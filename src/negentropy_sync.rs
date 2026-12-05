@@ -45,6 +45,7 @@ pub fn reconcile_unix_days(
                         %relay,
                         unix_day,
                         local = stats.local,
+                        have = stats.have,
                         missing = stats.missing,
                         stored = stats.stored,
                         invalid = stats.invalid,
@@ -96,6 +97,7 @@ impl<'a> RelayConnection<'a> {
 #[derive(Default)]
 struct ReconcileStats {
     local: usize,
+    have: usize,
     missing: usize,
     stored: usize,
     invalid: usize,
@@ -147,7 +149,7 @@ fn reconcile_unix_day_once(
 
     let mut negentropy = Negentropy::borrowed(&negentropy_storage, NEGENTROPY_FRAME_SIZE_LIMIT)?;
     let initial_message = negentropy.initiate()?;
-    let need_ids = reconcile_missing_ids(
+    let (need_ids, have) = reconcile_missing_ids(
         connection.socket()?,
         relay,
         unix_day,
@@ -160,6 +162,7 @@ fn reconcile_unix_day_once(
     let mut seen_ids: HashSet<String> = local_items.iter().map(|(_, id)| encode_hex(id)).collect();
     let mut stats = ReconcileStats {
         local: seen_ids.len(),
+        have,
         missing,
         ..ReconcileStats::default()
     };
@@ -267,11 +270,12 @@ fn reconcile_missing_ids(
     kinds: &[Kind],
     initial_message: Vec<u8>,
     negentropy: &mut Negentropy<'_, NegentropyStorageVector>,
-) -> Result<Vec<String>, Box<dyn Error>> {
+) -> Result<(Vec<String>, usize), Box<dyn Error>> {
     let subscription = format!("searchnos-negentropy-{unix_day}-{}", unique_suffix());
     send_neg_open(socket, &subscription, range, kinds, &initial_message)?;
     let mut need_ids = Vec::new();
     let mut seen_need_ids = HashSet::new();
+    let mut have_total = 0_usize;
     let mut round = 0_u64;
     let mut response_deadline = Instant::now() + RELAY_RESPONSE_TIMEOUT;
 
@@ -295,7 +299,9 @@ fn reconcile_missing_ids(
                 let mut have = Vec::new();
                 let mut need = Vec::new();
                 let response = negentropy.reconcile_with_ids(&query, &mut have, &mut need)?;
+                let round_have = have.len();
                 let round_need = need.len();
+                have_total += round_have;
                 for id in need {
                     let id = encode_hex(id.as_bytes());
                     if seen_need_ids.insert(id.clone()) {
@@ -306,7 +312,9 @@ fn reconcile_missing_ids(
                     %relay,
                     unix_day,
                     round,
+                    round_have,
                     round_need,
+                    have_total,
                     missing_total = need_ids.len(),
                     "negentropy round"
                 );
@@ -315,7 +323,7 @@ fn reconcile_missing_ids(
                     response_deadline = Instant::now() + RELAY_RESPONSE_TIMEOUT;
                 } else {
                     send_neg_close(socket, &subscription)?;
-                    return Ok(need_ids);
+                    return Ok((need_ids, have_total));
                 }
             }
             "NEG-ERR" if message.get(1).and_then(Value::as_str) == Some(subscription.as_str()) => {
