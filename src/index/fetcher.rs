@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use futures::StreamExt;
-use nostr_sdk::prelude::{
-    Client, ClientNotification, Filter, Keys, Kind, RelayUrl, SignerAuthenticator,
-};
+use nostr_sdk::prelude::{Client, ClientNotification, Filter, Kind, RelayUrl};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, sleep};
 
@@ -59,8 +57,7 @@ async fn run_fetcher(
         return Err(anyhow!("fetcher requires at least one kind"));
     }
 
-    let authenticator = SignerAuthenticator::new(Keys::generate());
-    let client = Client::builder().authenticator(authenticator).build();
+    let client = Client::new();
 
     let relay_list: Vec<String> = relays.iter().map(|url| url.to_string()).collect();
     let kind_list: Vec<u16> = kinds.iter().map(|kind| u16::from(*kind)).collect();
