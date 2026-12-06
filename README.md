@@ -72,8 +72,9 @@ See `compose.yaml` and `.env.example` for the configuration.
 - `SEARCHNOS_ALLOW_CLIENT_EVENTS` (optional): set to `true` or pass `serve --allow-client-events` to let any WebSocket client submit signed events for testing (default: `false`). Accepted events are stored in the search database.
 - `SRC_RELAYS` (optional): comma-separated list of source relay URLs to fetch events from.
 - `FETCH_KINDS` (optional): comma-separated list of numeric event kinds to fetch or reconcile with negentropy. When unset but `SRC_RELAYS` or `NEGENTROPY_RELAYS` is provided, a default set matching the NIP-50 indexer is used (`0,1,5,30023,40,41,42,43,44`).
-- `NEGENTROPY_RELAYS` (optional): comma-separated list of relays used for negentropy reconcile. Send `SIGUSR2` to the process to reconcile recent days. Negentropy uses the same kind set as `FETCH_KINDS`.
-- `NEGENTROPY_DAYS` (optional): number of recent UTC days reconciled on `SIGUSR2` (default: `2`).
+- `NEGENTROPY_RELAYS` (optional): comma-separated list of relays used for negentropy reconcile. Send `SIGUSR2` to the process to reconcile recent days, or set `NEGENTROPY_INTERVAL_SECONDS` to reconcile them periodically. Negentropy uses the same kind set as `FETCH_KINDS`.
+- `NEGENTROPY_DAYS` (optional): number of recent UTC days reconciled on `SIGUSR2` or periodic runs (default: `2`).
+- `NEGENTROPY_INTERVAL_SECONDS` (optional): interval in seconds of periodic negentropy reconcile with `NEGENTROPY_RELAYS`. Disabled when unset. The first run happens one interval after startup, so frequent restarts do not trigger a reconcile each time. A run is skipped while another reconcile is in progress. For example, `7200` with the default `NEGENTROPY_DAYS` reconciles the last 2 days every 2 hours.
 - `SEARCH_DAYS` (optional): maximum number of recent UTC day partitions searched. For example, `365` searches the current UTC day and the preceding 364 days. A client-provided `since` is preserved when it selects a shorter period.
 - `MAX_SEARCH_THREADS` (optional): number of initial-search database workers shared across all clients (default: `8`). An idle worker starts a search immediately. When every worker is busy, waiting searches are grouped into balanced batches as workers become available; live subscriptions after `EOSE` do not occupy a worker.
 - `SEARCHNOS_DB_PATH`: directory where searchnos-db keeps its storage files.

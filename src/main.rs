@@ -17,7 +17,7 @@ use searchnos::db_adapter::{
 };
 use searchnos::index::fetcher::spawn_fetcher;
 use searchnos::index::handlers::handle_update;
-use searchnos::maintenance::{negentropy_relays, spawn_negentropy_signal_listener};
+use searchnos::maintenance::{negentropy_relays, spawn_negentropy_reconciler};
 use searchnos::relay_sender::RelaySender;
 use searchnos::search::handlers::{
     ClientMessageError, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SubscriptionManager, handle_close,
@@ -501,6 +501,14 @@ struct ServeArgs {
     #[arg(long = "negentropy-days", env = "NEGENTROPY_DAYS", default_value_t = 2)]
     negentropy_days: u64,
 
+    /// Interval in seconds between periodic negentropy reconciles (disabled when unset).
+    /// The first run happens one interval after startup.
+    #[arg(
+        long = "negentropy-interval-seconds",
+        env = "NEGENTROPY_INTERVAL_SECONDS"
+    )]
+    negentropy_interval_seconds: Option<NonZeroU64>,
+
     /// Maximum number of subscriptions per client
     #[arg(long, env, default_value_t = 20)]
     max_subscriptions: usize,
@@ -682,13 +690,16 @@ async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Router> {
             relays = ?negentropy_relays,
             kinds = ?kind_list,
             days = args.negentropy_days,
+            interval_seconds = ?args.negentropy_interval_seconds,
             "configured negentropy reconcile"
         );
     }
-    spawn_negentropy_signal_listener(
+    spawn_negentropy_reconciler(
         app_state.db.clone(),
         negentropy_relays,
         args.negentropy_days,
+        args.negentropy_interval_seconds
+            .map(|seconds| Duration::from_secs(seconds.get())),
         fetch_kinds,
     );
 
@@ -899,6 +910,7 @@ mod tests {
             fetch_kinds: Vec::new(),
             negentropy_relays: Vec::new(),
             negentropy_days: 2,
+            negentropy_interval_seconds: None,
             max_subscriptions: 100,
             max_filters: 32,
             search_days: None,
