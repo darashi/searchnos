@@ -1142,7 +1142,7 @@ mod tests {
     fn latest_event_created_at_ignores_future_events() {
         let temp_dir = std::env::temp_dir().join(format!(
             "searchnos-health-future-test-{}",
-            rand::random::<u64>()
+            getrandom::u64().unwrap()
         ));
         let db_path = temp_dir.display().to_string();
         let db = searchnos::db_adapter::open_db(&db_path).unwrap();
@@ -1288,7 +1288,10 @@ mod tests {
         };
         let addr = listener.local_addr().unwrap();
         let db_path = std::env::temp_dir()
-            .join(format!("searchnos-db-event-test-{}", rand::random::<u64>()))
+            .join(format!(
+                "searchnos-db-event-test-{}",
+                getrandom::u64().unwrap()
+            ))
             .display()
             .to_string();
         let common = CommonArgs {
@@ -1447,7 +1450,7 @@ mod tests {
     impl WireClient {
         fn connect(addr: SocketAddr) -> Self {
             use nostrwire::client::{Connection, Received};
-            let mut connection = Connection::new(&format!("ws://{addr}/"), rand::random()).unwrap();
+            let mut connection = Connection::new(&format!("ws://{addr}/"), [0; 32]).unwrap();
             let mut socket = TcpStream::connect(addr).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1511,7 +1514,7 @@ mod tests {
             db_path: std::env::temp_dir()
                 .join(format!(
                     "searchnos-db-deflate-test-{}",
-                    rand::random::<u64>()
+                    getrandom::u64().unwrap()
                 ))
                 .display()
                 .to_string(),
@@ -1579,8 +1582,10 @@ mod tests {
     async fn import_respects_fetch_kinds() {
         use std::fs::{self, File};
 
-        let temp_dir =
-            std::env::temp_dir().join(format!("searchnos-import-test-{}", rand::random::<u64>()));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "searchnos-import-test-{}",
+            getrandom::u64().unwrap()
+        ));
         fs::create_dir_all(&temp_dir).unwrap();
 
         let db_path = temp_dir.join("db").display().to_string();

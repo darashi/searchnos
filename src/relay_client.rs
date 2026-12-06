@@ -59,7 +59,9 @@ impl RelayClient {
     }
 
     async fn open(url: &str) -> anyhow::Result<Self> {
-        let mut connection = client::Connection::new(url, rand::random())
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed).context("failed to read OS randomness")?;
+        let mut connection = client::Connection::new(url, seed)
             .with_context(|| format!("invalid relay url '{url}'"))?
             .with_header("User-Agent", USER_AGENT)?;
         let (host, port) = connection
