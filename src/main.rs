@@ -1,17 +1,10 @@
 use anyhow::{Context, anyhow};
-use axum::{
-    Extension, Router,
-    extract::{FromRequestParts, connect_info::ConnectInfo},
-    http::{StatusCode, request::Parts},
-    response::IntoResponse,
-    routing::get,
-};
-use futures::stream::StreamExt;
 use indicatif::{HumanBytes, ProgressBar, ProgressState, ProgressStyle};
-use nostr_sdk::prelude::{Event, Kind, PublicKey, Url};
+use nostrwire::relay::{self, Received, information_response, is_information_request};
+use nostrwire::{ClientMessage, KindClass, Limitation, RelayInformation};
 use searchnos::app_state::AppState;
 use searchnos::client_addr::ClientAddr;
-use searchnos::config::{DEFAULT_FETCH_KINDS, parse_fetch_kinds, parse_src_relays};
+use searchnos::config::{DEFAULT_FETCH_KINDS, PublicKeyArg, parse_fetch_kinds, parse_src_relays};
 use searchnos::db_adapter::{
     insert_event_json, open_db_with_compact_workers, open_db_with_snapshot_workers,
 };
@@ -32,115 +25,95 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, net::SocketAddr, sync::Arc};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tracing::{Instrument, Span};
-use yawc::{
-    CompressionLevel, HttpWebSocket as YawcWebSocket, IncomingUpgrade, Options,
-    frame::{Frame, OpCode},
-};
+use url::Url;
 
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+const READ_BUFFER_BYTES: usize = 16 * 1024;
 
 async fn process_message(
     state: Arc<AppState>,
     sender: RelaySender,
     subscriptions: SubscriptionManager,
     addr: ClientAddr,
-    msg: Frame,
+    client_message: ClientMessage,
 ) -> Result<(), ClientMessageError> {
-    match msg.opcode() {
-        OpCode::Text => {
-            let payload = msg.into_payload();
-            let text =
-                std::str::from_utf8(&payload).context("received text frame with invalid UTF-8")?;
-            tracing::debug!(message_bytes = payload.len(), "received text message");
-            let client_message =
-                nostr_sdk::prelude::ClientMessage::from_json(text).map_err(anyhow::Error::from)?;
-            match client_message {
-                nostr_sdk::prelude::ClientMessage::Req {
-                    subscription_id,
-                    filters,
-                } => {
-                    let filters = filters
-                        .into_iter()
-                        .map(|filter| filter.into_owned())
-                        .collect::<Vec<_>>();
-                    handle_req(
-                        state.clone(),
-                        sender.clone(),
-                        subscriptions.clone(),
-                        &subscription_id,
-                        filters,
-                    )
-                    .await
-                }
-                nostr_sdk::prelude::ClientMessage::Close(subscription_id) => {
-                    handle_close(subscriptions.clone(), addr.clone(), &subscription_id).await;
-                    Ok(())
-                }
-                nostr_sdk::prelude::ClientMessage::Event(event) => {
-                    if !state.allow_client_events {
-                        tracing::debug!(
-                            id = %event.id,
-                            kind = event.kind.as_u16(),
-                            pubkey = %event.pubkey,
-                            remote_ip = %addr.socket_addr().ip(),
-                            remote_port = addr.socket_addr().port(),
-                            "rejected EVENT message"
-                        );
-                        sender.ok(&event, false, "blocked: writes disabled").await?;
-                    } else if let Err(err) = event.verify() {
-                        let message = format!("invalid: {err}");
-                        sender.ok(&event, false, &message).await?;
-                    } else if let Err(err) = handle_update(state, &event).await {
-                        tracing::warn!(id = %event.id, error = %err, "failed to store client event");
-                        sender
-                            .ok(&event, false, "error: failed to store event")
-                            .await?;
-                    } else {
-                        sender.ok(&event, true, "").await?;
-                    }
-                    Ok(())
-                }
-                _ => Err(anyhow!("unsupported client message type").into()),
-            }?
+    match client_message {
+        ClientMessage::Req {
+            subscription,
+            filters,
+        } => {
+            handle_req(
+                state.clone(),
+                sender.clone(),
+                subscriptions.clone(),
+                &subscription,
+                filters,
+            )
+            .await
         }
-        OpCode::Close => {
-            tracing::debug!("close message received");
-            return Ok(());
+        ClientMessage::Close(subscription_id) => {
+            handle_close(subscriptions.clone(), addr.clone(), &subscription_id).await;
+            Ok(())
         }
-        OpCode::Pong => {}
-        OpCode::Ping => {}
-        OpCode::Binary => {
-            return Err(anyhow::anyhow!("binary websocket frames are not supported").into());
+        ClientMessage::Event(event) => {
+            if !state.allow_client_events {
+                tracing::debug!(
+                    id = %nostrwire::hex::encode(&event.id),
+                    kind = event.kind,
+                    pubkey = %nostrwire::hex::encode(&event.pubkey),
+                    remote_ip = %addr.socket_addr().ip(),
+                    remote_port = addr.socket_addr().port(),
+                    "rejected EVENT message"
+                );
+                sender.ok(&event, false, "blocked: writes disabled").await?;
+            } else if let Err(err) = event.verify() {
+                sender.ok(&event, false, &format!("invalid: {err}")).await?;
+            } else if let Err(err) = handle_update(state, &event).await {
+                tracing::warn!(
+                    id = %nostrwire::hex::encode(&event.id),
+                    error = %err,
+                    "failed to store client event"
+                );
+                sender
+                    .ok(&event, false, "error: failed to store event")
+                    .await?;
+            } else {
+                sender.ok(&event, true, "").await?;
+            }
+            Ok(())
         }
-        OpCode::Continuation => {
-            return Err(anyhow::anyhow!("continuation frames are not supported").into());
+        _ => Err(anyhow!("unsupported client message type").into()),
+    }
+}
+
+async fn report_error(sender: &RelaySender, err: ClientMessageError) -> anyhow::Result<()> {
+    match err {
+        ClientMessageError::Closed {
+            subscription_id,
+            message,
+        } => {
+            tracing::debug!(%subscription_id, %message, "rejected subscription");
+            sender.closed(subscription_id, &message).await
+        }
+        ClientMessageError::Internal(err) => {
+            tracing::warn!(error = %err, "error processing message");
+            sender.notice(&format!("Error: {}", err)).await
         }
     }
-    Ok(())
 }
 
-async fn send_notice(sender: RelaySender, msg: &str) -> anyhow::Result<()> {
-    sender.notice(msg).await
-}
-
-async fn send_closed(
-    sender: RelaySender,
-    subscription_id: nostr_sdk::prelude::SubscriptionId,
-    msg: &str,
-) -> anyhow::Result<()> {
-    sender.closed(subscription_id, msg).await
-}
-
-async fn spawn_pinger(state: Arc<AppState>, sender: RelaySender, span: Span) -> JoinHandle<()> {
+fn spawn_pinger(state: Arc<AppState>, sender: RelaySender, span: Span) -> JoinHandle<()> {
     tokio::spawn(
         async move {
             loop {
                 tokio::time::sleep(state.ping_interval).await;
                 tracing::debug!("sending ping");
-                let res = sender.frame(Frame::ping(Vec::<u8>::new())).await;
-                if let Err(e) = res {
+                if let Err(e) = sender.ping().await {
                     tracing::warn!("error sending ping: {}", e);
                     return;
                 }
@@ -150,22 +123,65 @@ async fn spawn_pinger(state: Arc<AppState>, sender: RelaySender, span: Span) -> 
     )
 }
 
-async fn websocket(
-    socket: YawcWebSocket,
+/// A Nostr WebSocket session, from the upgrade until the socket closes.
+struct Session {
     state: Arc<AppState>,
+    sender: RelaySender,
+    subscriptions: SubscriptionManager,
     addr: ClientAddr,
-    compression_enabled: bool,
-) {
+}
+
+impl Session {
+    /// Handle what the client sent. Returns false once the connection is over.
+    async fn receive(&self, connection: &mut relay::Connection, mut input: &[u8]) -> bool {
+        while let Some(received) = connection.receive(&mut input) {
+            let result = match received {
+                Received::Message { message, text } => {
+                    tracing::debug!(message_bytes = text.len(), "received text message");
+                    match process_message(
+                        self.state.clone(),
+                        self.sender.clone(),
+                        self.subscriptions.clone(),
+                        self.addr.clone(),
+                        message,
+                    )
+                    .await
+                    {
+                        Ok(()) => Ok(()),
+                        Err(err) => report_error(&self.sender, err).await,
+                    }
+                }
+                Received::Invalid { reply, error, .. } => {
+                    tracing::debug!(%error, "received invalid message");
+                    self.sender.relay_message(reply).await
+                }
+                Received::Write(bytes) => self.sender.bytes(bytes).await,
+                Received::WriteAndClose(bytes) | Received::Failed { bytes, .. } => {
+                    tracing::debug!("close message received");
+                    let _ = self.sender.close(bytes).await;
+                    return false;
+                }
+                _ => Ok(()),
+            };
+            if let Err(err) = result {
+                tracing::error!("error sending message: {}", err);
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn connection_span(addr: &ClientAddr, compression_enabled: bool) -> Span {
     let conn_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
     let socket_addr = addr.socket_addr();
-    let forwarded_header = addr.forwarded_raw().map(str::to_owned);
-    let connection_span = if let Some(ref header) = forwarded_header {
+    if let Some(header) = addr.forwarded_raw() {
         tracing::info_span!(
             "connection",
             conn_id = conn_id,
             remote_ip = %socket_addr.ip(),
             remote_port = socket_addr.port(),
-            forwarded = header.as_str(),
+            forwarded = header,
             compression = compression_enabled,
         )
     } else {
@@ -176,54 +192,129 @@ async fn websocket(
             remote_port = socket_addr.port(),
             compression = compression_enabled,
         )
+    }
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(header, _)| header.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+fn route_path(path: &str) -> &str {
+    path.split_once('?').map_or(path, |(path, _)| path)
+}
+
+struct Upgrade {
+    headers: Vec<(String, String)>,
+    encoder: relay::Encoder,
+    /// Bytes the client sent after the upgrade request in the same read.
+    rest: Vec<u8>,
+}
+
+/// Answer plain HTTP requests until the client upgrades to a WebSocket on `/`.
+async fn handshake(
+    state: &AppState,
+    reader: &mut OwnedReadHalf,
+    writer: &mut OwnedWriteHalf,
+    connection: &mut relay::Connection,
+    buffer: &mut [u8],
+) -> Option<Upgrade> {
+    loop {
+        let n = reader.read(buffer).await.ok()?;
+        if n == 0 {
+            if let Some(bytes) = connection.receive_eof() {
+                let _ = writer.write_all(&bytes).await;
+            }
+            return None;
+        }
+        let mut input = &buffer[..n];
+        while let Some(received) = connection.receive(&mut input) {
+            let (bytes, done) = match received {
+                Received::Opened {
+                    response,
+                    headers,
+                    path,
+                    encoder,
+                } if route_path(&path) == "/" => {
+                    writer.write_all(&response).await.ok()?;
+                    return Some(Upgrade {
+                        headers,
+                        encoder,
+                        rest: input.to_vec(),
+                    });
+                }
+                Received::Opened { .. } => (NOT_FOUND.to_vec(), true),
+                Received::HttpRequest {
+                    method,
+                    headers,
+                    path,
+                    default_response,
+                } => (
+                    http_response(state, &method, &headers, &path, default_response),
+                    true,
+                ),
+                Received::Write(bytes) => (bytes, false),
+                Received::WriteAndClose(bytes) | Received::Failed { bytes, .. } => (bytes, true),
+                _ => continue,
+            };
+            let written = writer.write_all(&bytes).await;
+            if done || written.is_err() {
+                let _ = writer.shutdown().await;
+                return None;
+            }
+        }
+    }
+}
+
+/// Serve one client socket: plain HTTP requests, or a Nostr WebSocket session on `/`.
+async fn handle_socket(stream: TcpStream, socket_addr: SocketAddr, state: Arc<AppState>) {
+    let _ = stream.set_nodelay(true);
+    let (mut reader, mut writer) = stream.into_split();
+    let mut connection = relay::Connection::default().with_any_path();
+    let mut buffer = vec![0; READ_BUFFER_BYTES];
+    let Some(upgrade) = handshake(
+        &state,
+        &mut reader,
+        &mut writer,
+        &mut connection,
+        &mut buffer,
+    )
+    .await
+    else {
+        return;
     };
-    let span_for_pinger = connection_span.clone();
+
+    let forwarded_header = state
+        .respect_forwarded_headers
+        .then(|| header_value(&upgrade.headers, "forwarded"))
+        .flatten();
+    let addr = ClientAddr::from_headers(socket_addr, forwarded_header);
+    let span = connection_span(&addr, upgrade.encoder.compresses());
 
     async move {
         let active_connections = state.active_connections.fetch_add(1, Ordering::SeqCst) + 1;
         tracing::info!(active_connections, "new websocket connection");
-        let (sender, mut receiver) = socket.split();
-        let sender = RelaySender::new(sender);
-        let subscriptions = SubscriptionManager::new();
+        let (sender, _writer) = RelaySender::spawn(writer, upgrade.encoder);
+        let pinger = spawn_pinger(state.clone(), sender.clone(), Span::current());
+        let session = Session {
+            state: state.clone(),
+            sender,
+            subscriptions: SubscriptionManager::new(),
+            addr,
+        };
 
-        // spawn pinger
-        let pinger_handle = spawn_pinger(state.clone(), sender.clone(), span_for_pinger).await;
-
-        while let Some(msg) = receiver.next().await {
-            let res = process_message(
-                state.clone(),
-                sender.clone(),
-                subscriptions.clone(),
-                addr.clone(),
-                msg,
-            )
-            .await;
-
-            if let Err(err) = res {
-                match err {
-                    ClientMessageError::Closed {
-                        subscription_id,
-                        message,
-                    } => {
-                        tracing::debug!(%subscription_id, %message, "rejected subscription");
-                        if let Err(send_err) =
-                            send_closed(sender.clone(), subscription_id, &message).await
-                        {
-                            tracing::error!("error sending closed: {}", send_err);
-                            break;
-                        }
-                    }
-                    ClientMessageError::Internal(err) => {
-                        tracing::warn!(error = %err, "error processing message");
-                        if let Err(send_err) =
-                            send_notice(sender.clone(), &format!("Error: {}", err)).await
-                        {
-                            tracing::error!("error sending notice: {}", send_err);
-                            break;
-                        }
-                    }
+        let mut open = session.receive(&mut connection, &upgrade.rest).await;
+        while open {
+            open = match reader.read(&mut buffer).await {
+                Ok(0) => false,
+                Ok(n) => session.receive(&mut connection, &buffer[..n]).await,
+                Err(err) => {
+                    tracing::debug!(error = %err, "failed to read from client");
+                    false
                 }
-            }
+            };
         }
 
         let active_connections = state
@@ -232,31 +323,70 @@ async fn websocket(
             .saturating_sub(1);
         tracing::info!(active_connections, "websocket connection closed");
 
-        subscriptions.close_all(addr.clone()).await;
+        session.subscriptions.close_all(session.addr.clone()).await;
 
-        pinger_handle.abort();
+        pinger.abort();
         tracing::info!(active_connections, "disconnected");
     }
-    .instrument(connection_span)
+    .instrument(span)
     .await;
 }
+
+const NOT_FOUND: &[u8] =
+    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+fn http_response(
+    state: &AppState,
+    method: &str,
+    headers: &[(String, String)],
+    path: &str,
+    default_response: &[u8],
+) -> Vec<u8> {
+    match route_path(path) {
+        "/healthz" if matches!(method, "GET" | "HEAD") => {
+            tracing::debug!("health check");
+            let (status, body) = health_check(state);
+            text_response(method, status, &body)
+        }
+        "/" if is_information_request(method, headers) => {
+            information_response(method, &state.relay_info)
+        }
+        "/" | "/healthz" => default_response.to_vec(),
+        _ => NOT_FOUND.to_vec(),
+    }
+}
+
+fn text_response(method: &str, status: u16, body: &str) -> Vec<u8> {
+    let reason = match status {
+        200 => "OK",
+        _ => "Service Unavailable",
+    };
+    let mut response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    if method != "HEAD" {
+        response.push_str(body);
+    }
+    response.into_bytes()
+}
+
+const HTTP_OK: u16 = 200;
+const HTTP_SERVICE_UNAVAILABLE: u16 = 503;
 
 fn health_check_response(
     latest_event_created_at: Option<u64>,
     now: u64,
     max_event_age: Duration,
-) -> (StatusCode, String) {
+) -> (u16, String) {
     let Some(latest_event_created_at) = latest_event_created_at else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no events found".to_string(),
-        );
+        return (HTTP_SERVICE_UNAVAILABLE, "no events found".to_string());
     };
 
     let age_seconds = now.saturating_sub(latest_event_created_at);
     if age_seconds > max_event_age.as_secs() {
         (
-            StatusCode::SERVICE_UNAVAILABLE,
+            HTTP_SERVICE_UNAVAILABLE,
             format!(
                 "latest event is stale: latest_event_age_seconds={age_seconds} max_age_seconds={}",
                 max_event_age.as_secs()
@@ -264,22 +394,20 @@ fn health_check_response(
         )
     } else {
         (
-            StatusCode::OK,
+            HTTP_OK,
             format!("OK latest_event_age_seconds={age_seconds}"),
         )
     }
 }
 
-async fn health_check(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
-    tracing::debug!("health check");
-
+fn health_check(state: &AppState) -> (u16, String) {
     let now = current_unix_timestamp();
     match latest_event_created_at(&state.db, now) {
         Ok(latest_event_created_at) => {
             health_check_response(latest_event_created_at, now, state.health_max_event_age)
         }
         Err(err) => (
-            StatusCode::SERVICE_UNAVAILABLE,
+            HTTP_SERVICE_UNAVAILABLE,
             format!("health check failed: {err}"),
         ),
     }
@@ -310,96 +438,6 @@ fn current_unix_timestamp() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-const RELAY_INFO_CORS_HEADERS: [(&str, &str); 3] = [
-    ("Access-Control-Allow-Origin", "*"),
-    ("Access-Control-Allow-Methods", "GET"),
-    ("Access-Control-Allow-Headers", "Accept"),
-];
-
-async fn relay_info_preflight() -> impl IntoResponse {
-    (StatusCode::NO_CONTENT, RELAY_INFO_CORS_HEADERS)
-}
-
-struct ReturnRelayInfoExtractor {}
-
-impl<S> FromRequestParts<S> for ReturnRelayInfoExtractor
-where
-    S: Send + Sync,
-{
-    type Rejection = axum::response::Response;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        if let Some(_upgrade) = parts.headers.get("upgrade") {
-            Ok(ReturnRelayInfoExtractor {})
-        } else {
-            if let Some(accept) = parts.headers.get("accept")
-                && accept == "application/nostr+json"
-            {
-                use axum::RequestPartsExt;
-                let Extension(state) = parts
-                    .extract::<Extension<Arc<AppState>>>()
-                    .await
-                    .map_err(|err| err.into_response())?;
-                let relay_info = state.relay_info.clone();
-
-                let res = (
-                    StatusCode::OK,
-                    RELAY_INFO_CORS_HEADERS,
-                    [("Content-Type", "application/json")],
-                    relay_info,
-                )
-                    .into_response();
-
-                return Err(res);
-            }
-            Err((StatusCode::OK, "Please use a Nostr client to connect.").into_response())
-        }
-    }
-}
-
-async fn websocket_handler(
-    _: ReturnRelayInfoExtractor,
-    ws: IncomingUpgrade,
-    Extension(state): Extension<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: axum::http::HeaderMap,
-) -> axum::response::Response {
-    let forwarded_header = if state.respect_forwarded_headers {
-        headers
-            .get(axum::http::header::FORWARDED)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-    } else {
-        None
-    };
-    let client_addr = ClientAddr::from_headers(addr, forwarded_header.as_deref());
-    let options = Options::default()
-        .with_compression_level(CompressionLevel::best())
-        .with_utf8();
-
-    let (response, upgrade) = match ws.upgrade(options) {
-        Ok(parts) => parts,
-        Err(err) => {
-            tracing::warn!("failed to prepare websocket upgrade: {}", err);
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-    };
-    let compression_enabled = response
-        .headers()
-        .get(axum::http::header::SEC_WEBSOCKET_EXTENSIONS)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains("permessage-deflate"));
-
-    tokio::spawn(async move {
-        match upgrade.await {
-            Ok(socket) => websocket(socket, state, client_addr, compression_enabled).await,
-            Err(err) => tracing::warn!("failed to complete websocket upgrade: {}", err),
-        }
-    });
-
-    response.into_response()
 }
 
 use clap::{Args as ClapArgs, Parser, Subcommand};
@@ -555,11 +593,11 @@ struct ServeArgs {
 
     /// Public key of the relay administrator
     #[arg(long, env)]
-    relay_pubkey: Option<PublicKey>,
+    relay_pubkey: Option<PublicKeyArg>,
 
     /// Relay's own public key
     #[arg(long, env)]
-    relay_self: Option<PublicKey>,
+    relay_self: Option<PublicKeyArg>,
 
     /// Administrator contact URI, for example mailto:admin@example.org
     #[arg(long, env)]
@@ -579,29 +617,28 @@ struct ServeArgs {
 }
 
 impl ServeArgs {
-    fn relay_information(&self, version: &str) -> serde_json::Value {
-        let mut info = serde_json::json!({
-            "name": self.relay_name,
-            "description": self.relay_description,
-            "pubkey": self.relay_pubkey,
-            "self": self.relay_self,
-            "contact": self.relay_contact,
-            "icon": self.relay_icon,
-            "banner": self.relay_banner,
-            "terms_of_service": self.relay_terms_of_service,
-            "supported_nips": [1, 9, 11, 22, 28, 40, 50],
-            "software": env!("CARGO_PKG_REPOSITORY"),
-            "version": version,
-            "limitation": {
-                "max_subscriptions": self.max_subscriptions,
-                "default_limit": DEFAULT_SEARCH_LIMIT,
-                "max_limit": MAX_SEARCH_LIMIT,
+    fn relay_information(&self, version: &str) -> RelayInformation {
+        let url = |url: &Option<Url>| url.as_ref().map(Url::to_string);
+        RelayInformation {
+            name: Some(self.relay_name.clone()),
+            description: Some(self.relay_description.clone()),
+            pubkey: self.relay_pubkey.map(PublicKeyArg::into_bytes),
+            self_pubkey: self.relay_self.map(PublicKeyArg::into_bytes),
+            contact: url(&self.relay_contact),
+            icon: url(&self.relay_icon),
+            banner: url(&self.relay_banner),
+            terms_of_service: url(&self.relay_terms_of_service),
+            supported_nips: [1, 9, 11, 22, 28, 40, 50].into(),
+            software: Some(env!("CARGO_PKG_REPOSITORY").to_owned()),
+            version: Some(version.to_owned()),
+            limitation: Limitation {
+                max_subscriptions: Some(self.max_subscriptions as u64),
+                default_limit: Some(DEFAULT_SEARCH_LIMIT),
+                max_limit: Some(MAX_SEARCH_LIMIT),
+                ..Limitation::default()
             },
-        });
-        info.as_object_mut()
-            .expect("relay information is a JSON object")
-            .retain(|_, value| !value.is_null());
-        info
+            ..RelayInformation::default()
+        }
     }
 }
 
@@ -621,7 +658,7 @@ struct ImportArgs {
     fetch_kinds: Vec<String>,
 }
 
-async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Router> {
+async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Arc<AppState>> {
     let version = format!(
         "v{}-{}",
         env!("CARGO_PKG_VERSION"),
@@ -655,7 +692,7 @@ async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Router> {
         db,
         ephemeral_events: tokio::sync::broadcast::channel(1024).0,
         allow_client_events: args.allow_client_events,
-        relay_info: args.relay_information(&version).to_string(),
+        relay_info: args.relay_information(&version),
         max_subscriptions: args.max_subscriptions,
         max_filters: args.max_filters,
         search_days: args.search_days,
@@ -678,17 +715,14 @@ async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Router> {
     );
 
     if !src_relays.is_empty() {
-        let relay_list: Vec<String> = src_relays.iter().map(|url| url.to_string()).collect();
-        let kind_list: Vec<u16> = fetch_kinds.iter().map(|kind| u16::from(*kind)).collect();
-        tracing::info!(relays = ?relay_list, kinds = ?kind_list, "configured source fetching");
+        tracing::info!(relays = ?src_relays, kinds = ?fetch_kinds, "configured source fetching");
         let _fetch_handle = spawn_fetcher(app_state.clone(), src_relays, fetch_kinds.clone());
     }
 
     if !negentropy_relays.is_empty() {
-        let kind_list: Vec<u16> = fetch_kinds.iter().map(|kind| u16::from(*kind)).collect();
         tracing::info!(
             relays = ?negentropy_relays,
-            kinds = ?kind_list,
+            kinds = ?fetch_kinds,
             days = args.negentropy_days,
             interval_seconds = ?args.negentropy_interval_seconds,
             "configured negentropy reconcile"
@@ -703,12 +737,21 @@ async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Router> {
         fetch_kinds,
     );
 
-    let app = Router::new()
-        .route("/healthz", get(health_check))
-        .route("/", get(websocket_handler).options(relay_info_preflight))
-        .layer(Extension(app_state));
+    Ok(app_state)
+}
 
-    Ok(app)
+async fn serve(listener: TcpListener, state: Arc<AppState>) -> anyhow::Result<()> {
+    loop {
+        match listener.accept().await {
+            Ok((stream, socket_addr)) => {
+                tokio::spawn(handle_socket(stream, socket_addr, state.clone()));
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to accept connection");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
 }
 
 fn init_tracing() {
@@ -738,18 +781,12 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn run_serve(common: CommonArgs, args: ServeArgs) -> anyhow::Result<()> {
-    let app = app(&common, &args).await?;
+    let state = app(&common, &args).await?;
 
     let addr = SocketAddr::from(([0, 0, 0, 0], args.port));
     tracing::info!("listening on {}", addr);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
-
-    Ok(())
+    let listener = TcpListener::bind(addr).await?;
+    serve(listener, state).await
 }
 
 #[derive(Debug)]
@@ -770,7 +807,7 @@ async fn run_import(common: CommonArgs, args: ImportArgs) -> anyhow::Result<()> 
 
 fn import_blocking(common: CommonArgs, args: ImportArgs) -> Result<ImportSummary, anyhow::Error> {
     let fetch_kinds = parse_fetch_kinds(&args.fetch_kinds)?;
-    let allowed_kinds: Option<HashSet<Kind>> = if fetch_kinds.is_empty() {
+    let allowed_kinds: Option<HashSet<u16>> = if fetch_kinds.is_empty() {
         None
     } else {
         Some(fetch_kinds.into_iter().collect())
@@ -800,9 +837,13 @@ fn import_blocking(common: CommonArgs, args: ImportArgs) -> Result<ImportSummary
             continue;
         }
 
-        let event: Event = serde_json::from_str(&raw_line)
+        #[derive(serde::Deserialize)]
+        struct EventKind {
+            kind: u16,
+        }
+        let event: EventKind = serde_json::from_str(&raw_line)
             .with_context(|| format!("failed to parse event at line {}", idx + 1))?;
-        if event.kind.is_ephemeral()
+        if KindClass::of(event.kind) == KindClass::Ephemeral
             || allowed_kinds
                 .as_ref()
                 .is_some_and(|kinds| !kinds.contains(&event.kind))
@@ -892,7 +933,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
 
-    use nostr_sdk::prelude::FinalizeEvent;
+    use nostr_sdk::prelude::{FinalizeEvent, Kind};
 
     use super::*;
 
@@ -978,7 +1019,8 @@ mod tests {
         let Command::Serve(args) = cli.command else {
             panic!("expected serve command");
         };
-        let info = args.relay_information("test");
+        let info: serde_json::Value =
+            serde_json::from_str(&args.relay_information("test").to_json()).unwrap();
         assert_eq!(info["name"], "Search Relay");
         assert_eq!(info["description"], "Search public notes");
         assert_eq!(info["pubkey"], admin.to_hex());
@@ -1047,8 +1089,8 @@ mod tests {
         for response in [headers, preflight_headers] {
             for expected in [
                 "Access-Control-Allow-Origin: *",
-                "Access-Control-Allow-Methods: GET",
-                "Access-Control-Allow-Headers: Accept",
+                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS",
+                "Access-Control-Allow-Headers: *",
             ] {
                 assert!(
                     response
@@ -1061,8 +1103,8 @@ mod tests {
         let info: serde_json::Map<String, serde_json::Value> = serde_json::from_str(body).unwrap();
         assert_eq!(info["name"], "searchnos");
         assert_eq!(info["software"], env!("CARGO_PKG_REPOSITORY"));
-        let software: axum::http::Uri = info["software"].as_str().unwrap().parse().unwrap();
-        assert!(software.scheme().is_some() && software.authority().is_some());
+        let software = Url::parse(info["software"].as_str().unwrap()).unwrap();
+        assert!(software.has_host());
         assert!(info.values().all(|value| !value.is_null()));
         for field in [
             "pubkey",
@@ -1082,19 +1124,16 @@ mod tests {
     fn health_check_reports_latest_event_age() {
         assert_eq!(
             health_check_response(None, 100, Duration::from_secs(60)),
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "no events found".to_string()
-            )
+            (HTTP_SERVICE_UNAVAILABLE, "no events found".to_string())
         );
         assert_eq!(
             health_check_response(Some(40), 100, Duration::from_secs(60)),
-            (StatusCode::OK, "OK latest_event_age_seconds=60".to_string())
+            (HTTP_OK, "OK latest_event_age_seconds=60".to_string())
         );
         assert_eq!(
             health_check_response(Some(39), 100, Duration::from_secs(60)),
             (
-                StatusCode::SERVICE_UNAVAILABLE,
+                HTTP_SERVICE_UNAVAILABLE,
                 "latest event is stale: latest_event_age_seconds=61 max_age_seconds=60".to_string()
             )
         );
@@ -1153,12 +1192,7 @@ mod tests {
 
         let join_handle = tokio::spawn(async move {
             let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
+            serve(listener, app).await.unwrap();
         });
 
         tokio::task::spawn_blocking(move || check_relay_information(port))
@@ -1219,12 +1253,7 @@ mod tests {
 
         let join_handle = tokio::spawn(async move {
             let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
+            serve(listener, app).await.unwrap();
         });
 
         let response =
@@ -1271,12 +1300,7 @@ mod tests {
         args.allow_client_events = allow_client_events;
         let app = app(&common, &args).await.unwrap();
         let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
+            serve(listener, app).await.unwrap();
         });
 
         tokio::task::spawn_blocking(move || {
@@ -1411,6 +1435,145 @@ mod tests {
             read(&mut subscriber),
             serde_json::json!(["EOSE", "snapshot"])
         );
+    }
+
+    /// A blocking nostrwire client, which offers permessage-deflate.
+    struct WireClient {
+        socket: TcpStream,
+        connection: nostrwire::client::Connection,
+        encoder: nostrwire::client::Encoder,
+        received: std::collections::VecDeque<String>,
+    }
+
+    impl WireClient {
+        fn connect(addr: SocketAddr) -> Self {
+            use nostrwire::client::{Connection, Received};
+            let mut connection = Connection::new(&format!("ws://{addr}/"), rand::random()).unwrap();
+            let mut socket = TcpStream::connect(addr).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            socket.write_all(&connection.request()).unwrap();
+            let mut buffer = [0; 4096];
+            loop {
+                let n = socket.read(&mut buffer).unwrap();
+                assert!(n > 0, "relay closed during handshake");
+                let mut input = &buffer[..n];
+                if let Some(Received::Opened { encoder, .. }) = connection.receive(&mut input) {
+                    assert!(input.is_empty());
+                    return Self {
+                        socket,
+                        connection,
+                        encoder,
+                        received: Default::default(),
+                    };
+                }
+            }
+        }
+
+        fn send(&mut self, text: &str) {
+            let frame = self.encoder.text(text);
+            self.socket.write_all(&frame).unwrap();
+        }
+
+        fn read(&mut self) -> serde_json::Value {
+            use nostrwire::client::Received;
+            let mut buffer = [0; 4096];
+            loop {
+                if let Some(text) = self.received.pop_front() {
+                    return serde_json::from_str(&text).unwrap();
+                }
+                let n = self.socket.read(&mut buffer).unwrap();
+                assert!(n > 0, "relay closed the connection");
+                let mut input = &buffer[..n];
+                while let Some(received) = self.connection.receive(&mut input) {
+                    match received {
+                        Received::Message { text, .. } => self.received.push_back(text),
+                        Received::Write(bytes) => self.socket.write_all(&bytes).unwrap(),
+                        other => panic!("unexpected {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compressed_connection_serves_concurrent_subscriptions() {
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                println!("skipping compressed connection test: {err}");
+                return;
+            }
+            Err(err) => panic!("failed to bind test listener: {err}"),
+        };
+        let addr = listener.local_addr().unwrap();
+        let common = CommonArgs {
+            db_path: std::env::temp_dir()
+                .join(format!(
+                    "searchnos-db-deflate-test-{}",
+                    rand::random::<u64>()
+                ))
+                .display()
+                .to_string(),
+            compact_workers: None,
+        };
+        let mut args = default_serve_args(addr.port());
+        args.allow_client_events = true;
+        let server = tokio::spawn(serve(listener, app(&common, &args).await.unwrap()));
+
+        tokio::task::spawn_blocking(move || {
+            let mut client = WireClient::connect(addr);
+            assert!(
+                client.encoder.compresses(),
+                "permessage-deflate was not agreed"
+            );
+            let keys = nostr_sdk::prelude::Keys::generate();
+            let mut ids = std::collections::BTreeSet::new();
+            for i in 0..30 {
+                let event = nostr_sdk::prelude::EventBuilder::new(
+                    Kind::TextNote,
+                    format!("compressed note {i}"),
+                )
+                .finalize(&keys)
+                .unwrap();
+                client.send(&nostrwire::ClientMessage::event_json(&event.as_json()));
+                assert_eq!(client.read(), serde_json::json!(["OK", event.id, true, ""]));
+                ids.insert(event.id.to_hex());
+            }
+
+            let subscriptions = ["a", "b", "c"];
+            for subscription in subscriptions {
+                client.send(
+                    &serde_json::json!(["REQ", subscription, {"search": "compressed note"}])
+                        .to_string(),
+                );
+            }
+            let mut events: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+                Default::default();
+            let mut open = subscriptions.len();
+            while open > 0 {
+                let message = client.read();
+                let subscription = message[1].as_str().unwrap().to_owned();
+                match message[0].as_str().unwrap() {
+                    "EVENT" => {
+                        let id = message[2]["id"].as_str().unwrap().to_owned();
+                        events.entry(subscription).or_default().insert(id);
+                    }
+                    "EOSE" => open -= 1,
+                    other => panic!("unexpected {other}: {message}"),
+                }
+            }
+            for subscription in subscriptions {
+                assert_eq!(events[subscription], ids, "subscription {subscription}");
+            }
+        })
+        .await
+        .unwrap();
+
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(&common.db_path).unwrap();
     }
 
     #[tokio::test]

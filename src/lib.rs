@@ -5,5 +5,6 @@ pub mod db_adapter;
 pub mod index;
 pub mod maintenance;
 pub mod negentropy_sync;
+pub mod relay_client;
 pub mod relay_sender;
 pub mod search;

@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use nostr_sdk::prelude::Kind;
 use searchnos_db::SearchnosDB;
 use tokio::time::{Interval, MissedTickBehavior};
 use tracing::{info, warn};
@@ -19,7 +18,7 @@ pub fn spawn_negentropy_reconciler(
     relays: Vec<String>,
     days: u64,
     interval: Option<Duration>,
-    kinds: Vec<Kind>,
+    kinds: Vec<u16>,
 ) {
     tokio::spawn(async move {
         let mut usr2 = Usr2::new();
@@ -59,11 +58,10 @@ pub fn spawn_negentropy_reconciler(
                 .spawn(move || {
                     let started_at = Instant::now();
                     let unix_days = recent_unix_days(days);
-                    let kind_list: Vec<u16> = kinds.iter().map(|kind| u16::from(*kind)).collect();
                     info!(
                         trigger,
                         days,
-                        kinds = ?kind_list,
+                        kinds = ?kinds,
                         "starting negentropy reconcile"
                     );
                     if let Err(err) =

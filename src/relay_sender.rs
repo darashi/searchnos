@@ -1,39 +1,100 @@
-use futures::{sink::SinkExt, stream::SplitSink};
-use nostr_sdk::prelude::{Event, RelayMessage, SubscriptionId};
-use std::sync::Arc;
-use tokio::sync::Mutex;
-use yawc::{HttpWebSocket as YawcWebSocket, frame::Frame};
+use nostrwire::relay::Encoder;
+use nostrwire::{Event, RelayMessage, SubscriptionId};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
-pub type WsSink = SplitSink<YawcWebSocket, Frame>;
+const OUTBOX_CAPACITY: usize = 64;
 
+enum Outgoing {
+    Message(RelayMessage),
+    EventJson(SubscriptionId, String),
+    Ping,
+    Bytes(Vec<u8>),
+    Close(Vec<u8>),
+}
+
+/// Queues messages for the one task that owns the socket's write half and the
+/// connection's encoder, so frames reach the socket in the order they were
+/// encoded, as permessage-deflate with context takeover requires.
 #[derive(Clone)]
 pub struct RelaySender {
-    inner: Arc<Mutex<WsSink>>,
+    outbox: mpsc::Sender<Outgoing>,
 }
 
 impl RelaySender {
-    pub fn new(inner: WsSink) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(inner)),
-        }
+    pub fn spawn<W>(mut writer: W, mut encoder: Encoder) -> (Self, JoinHandle<()>)
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (outbox, mut inbox) = mpsc::channel(OUTBOX_CAPACITY);
+        let task = tokio::spawn(async move {
+            while let Some(outgoing) = inbox.recv().await {
+                let (bytes, close) = match outgoing {
+                    Outgoing::Message(message) => (encoder.frame(&message), false),
+                    Outgoing::EventJson(subscription_id, event_json) => (
+                        encoder.text(&RelayMessage::event_json(&subscription_id, &event_json)),
+                        false,
+                    ),
+                    Outgoing::Ping => match encoder.ping(&[]) {
+                        Ok(bytes) => (bytes, false),
+                        Err(err) => {
+                            tracing::warn!("error encoding ping: {}", err);
+                            return;
+                        }
+                    },
+                    Outgoing::Bytes(bytes) => (bytes, false),
+                    Outgoing::Close(bytes) => (bytes, true),
+                };
+                if let Err(err) = writer.write_all(&bytes).await {
+                    tracing::debug!(error = %err, "failed to write to client");
+                    return;
+                }
+                if close {
+                    let _ = writer.shutdown().await;
+                    return;
+                }
+            }
+            let _ = writer.shutdown().await;
+        });
+        (Self { outbox }, task)
     }
 
-    pub async fn text(&self, text: impl Into<String>) -> anyhow::Result<()> {
-        self.inner
-            .lock()
+    async fn send(&self, outgoing: Outgoing) -> anyhow::Result<()> {
+        self.outbox
+            .send(outgoing)
             .await
-            .send(Frame::text(text.into()))
-            .await?;
-        Ok(())
+            .map_err(|_| anyhow::anyhow!("connection closed"))
     }
 
-    pub async fn frame(&self, frame: Frame) -> anyhow::Result<()> {
-        self.inner.lock().await.send(frame).await?;
-        Ok(())
+    pub async fn relay_message(&self, msg: RelayMessage) -> anyhow::Result<()> {
+        self.send(Outgoing::Message(msg)).await
     }
 
-    pub async fn relay_message(&self, msg: RelayMessage<'_>) -> anyhow::Result<()> {
-        self.text(msg.as_json()).await
+    pub async fn event_json(
+        &self,
+        subscription_id: &SubscriptionId,
+        event_json: impl Into<String>,
+    ) -> anyhow::Result<()> {
+        self.send(Outgoing::EventJson(
+            subscription_id.clone(),
+            event_json.into(),
+        ))
+        .await
+    }
+
+    pub async fn ping(&self) -> anyhow::Result<()> {
+        self.send(Outgoing::Ping).await
+    }
+
+    /// Write bytes the connection produced, such as a Pong.
+    pub async fn bytes(&self, bytes: Vec<u8>) -> anyhow::Result<()> {
+        self.send(Outgoing::Bytes(bytes)).await
+    }
+
+    /// Write the final bytes, such as a Close frame, then close the socket.
+    pub async fn close(&self, bytes: Vec<u8>) -> anyhow::Result<()> {
+        self.send(Outgoing::Close(bytes)).await
     }
 
     pub async fn notice(&self, msg: &str) -> anyhow::Result<()> {
