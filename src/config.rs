@@ -71,6 +71,24 @@ impl FromStr for PublicKeyArg {
     }
 }
 
+/// Accept a URI written as `scheme:rest`, such as `https://example.org/icon.png`
+/// or `mailto:admin@example.org`, so a value missing its scheme fails at startup.
+pub fn parse_uri(value: &str) -> anyhow::Result<String> {
+    let (scheme, rest) = value
+        .split_once(':')
+        .ok_or_else(|| anyhow!("expected a URI such as https://example.org/"))?;
+    let mut chars = scheme.chars();
+    let valid_scheme = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !valid_scheme {
+        return Err(anyhow!("invalid URI scheme '{scheme}'"));
+    }
+    if rest.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(anyhow!("invalid URI '{value}'"));
+    }
+    Ok(value.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,5 +102,20 @@ mod tests {
         assert_eq!(hex.parse::<PublicKeyArg>().unwrap(), expected);
         assert_eq!(npub.parse::<PublicKeyArg>().unwrap(), expected);
         assert!("nsec1xyz".parse::<PublicKeyArg>().is_err());
+    }
+
+    #[test]
+    fn uri_requires_a_scheme() {
+        for valid in ["https://example.org/icon.png", "mailto:admin@example.org"] {
+            assert_eq!(parse_uri(valid).unwrap(), valid);
+        }
+        for invalid in [
+            "example.org/icon.png",
+            "1http://example.org",
+            "https:",
+            "https://example.org/a b",
+        ] {
+            assert!(parse_uri(invalid).is_err(), "{invalid}");
+        }
     }
 }

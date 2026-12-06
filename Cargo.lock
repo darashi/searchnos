@@ -1433,7 +1433,6 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite 0.30.0",
  "unicode-normalization",
- "url",
  "webpki-roots 1.0.12",
 ]
 

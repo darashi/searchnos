@@ -4,7 +4,9 @@ use nostrwire::relay::{self, Received, information_response, is_information_requ
 use nostrwire::{ClientMessage, KindClass, Limitation, RelayInformation};
 use searchnos::app_state::AppState;
 use searchnos::client_addr::ClientAddr;
-use searchnos::config::{DEFAULT_FETCH_KINDS, PublicKeyArg, parse_fetch_kinds, parse_src_relays};
+use searchnos::config::{
+    DEFAULT_FETCH_KINDS, PublicKeyArg, parse_fetch_kinds, parse_src_relays, parse_uri,
+};
 use searchnos::db_adapter::{
     insert_event_json, open_db_with_compact_workers, open_db_with_snapshot_workers,
 };
@@ -30,7 +32,6 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tracing::{Instrument, Span};
-use url::Url;
 
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 const READ_BUFFER_BYTES: usize = 16 * 1024;
@@ -600,34 +601,33 @@ struct ServeArgs {
     relay_self: Option<PublicKeyArg>,
 
     /// Administrator contact URI, for example mailto:admin@example.org
-    #[arg(long, env)]
-    relay_contact: Option<Url>,
+    #[arg(long, env, value_parser = parse_uri)]
+    relay_contact: Option<String>,
 
     /// URL of the relay icon
-    #[arg(long, env)]
-    relay_icon: Option<Url>,
+    #[arg(long, env, value_parser = parse_uri)]
+    relay_icon: Option<String>,
 
     /// URL of the relay banner
-    #[arg(long, env)]
-    relay_banner: Option<Url>,
+    #[arg(long, env, value_parser = parse_uri)]
+    relay_banner: Option<String>,
 
     /// URL of the relay terms of service
-    #[arg(long, env)]
-    relay_terms_of_service: Option<Url>,
+    #[arg(long, env, value_parser = parse_uri)]
+    relay_terms_of_service: Option<String>,
 }
 
 impl ServeArgs {
     fn relay_information(&self, version: &str) -> RelayInformation {
-        let url = |url: &Option<Url>| url.as_ref().map(Url::to_string);
         RelayInformation {
             name: Some(self.relay_name.clone()),
             description: Some(self.relay_description.clone()),
             pubkey: self.relay_pubkey.map(PublicKeyArg::into_bytes),
             self_pubkey: self.relay_self.map(PublicKeyArg::into_bytes),
-            contact: url(&self.relay_contact),
-            icon: url(&self.relay_icon),
-            banner: url(&self.relay_banner),
-            terms_of_service: url(&self.relay_terms_of_service),
+            contact: self.relay_contact.clone(),
+            icon: self.relay_icon.clone(),
+            banner: self.relay_banner.clone(),
+            terms_of_service: self.relay_terms_of_service.clone(),
             supported_nips: [1, 9, 11, 22, 28, 40, 50].into(),
             software: Some(env!("CARGO_PKG_REPOSITORY").to_owned()),
             version: Some(version.to_owned()),
@@ -1103,8 +1103,7 @@ mod tests {
         let info: serde_json::Map<String, serde_json::Value> = serde_json::from_str(body).unwrap();
         assert_eq!(info["name"], "searchnos");
         assert_eq!(info["software"], env!("CARGO_PKG_REPOSITORY"));
-        let software = Url::parse(info["software"].as_str().unwrap()).unwrap();
-        assert!(software.has_host());
+        assert!(env!("CARGO_PKG_REPOSITORY").starts_with("https://"));
         assert!(info.values().all(|value| !value.is_null()));
         for field in [
             "pubkey",
