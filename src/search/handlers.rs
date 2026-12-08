@@ -200,9 +200,12 @@ fn spawn_subscription_task(
                                 break;
                             }
                         }
-                        None if snapshot_complete => break,
                         None => {
-                            let message = "error: failed to subscribe: subscription ended before EOSE";
+                            let message = if snapshot_complete {
+                                "error: subscription dropped: too slow to receive live events"
+                            } else {
+                                "error: failed to subscribe: subscription ended before EOSE"
+                            };
                             if let Err(send_err) = send_closed(&sender, &subscription_id, message).await {
                                 tracing::warn!(
                                     error = %send_err,
