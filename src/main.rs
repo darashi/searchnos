@@ -687,6 +687,7 @@ async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Arc<AppSta
         common.compact_workers,
         args.max_search_threads,
     )?);
+    spawn_background_reindex(db.clone());
 
     let app_state = Arc::new(AppState {
         db,
@@ -738,6 +739,25 @@ async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Arc<AppSta
     );
 
     Ok(app_state)
+}
+
+/// Rebuild missing or stale search sidecars while serving. Queries keep
+/// searching a stale sidecar until its partition is rebuilt.
+fn spawn_background_reindex(db: Arc<SearchnosDB>) {
+    let spawned = std::thread::Builder::new()
+        .name("searchnos-reindex".to_owned())
+        .spawn(move || match db.reindex() {
+            Ok(stats) => tracing::info!(
+                files = stats.files,
+                skipped_files = stats.skipped_files,
+                events = stats.events,
+                "finished background reindex"
+            ),
+            Err(err) => tracing::warn!(error = %err, "background reindex failed"),
+        });
+    if let Err(err) = spawned {
+        tracing::warn!(error = %err, "failed to start background reindex");
+    }
 }
 
 async fn serve(listener: TcpListener, state: Arc<AppState>) -> anyhow::Result<()> {
