@@ -518,7 +518,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1376,7 +1376,7 @@ dependencies = [
 [[package]]
 name = "searchnos-db"
 version = "0.1.0"
-source = "git+https://github.com/darashi/searchnos-db#3aac8fda724ec9378e45aaa185a7c866aee194d8"
+source = "git+https://github.com/darashi/searchnos-db#3cea829439f972d016bf11782d69a998ad65fd38"
 dependencies = [
  "aho-corasick",
  "futures-core",
