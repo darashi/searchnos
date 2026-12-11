@@ -1,5 +1,5 @@
+use crate::progress::{Progress, Unit};
 use anyhow::{Context, anyhow};
-use indicatif::{HumanBytes, ProgressBar, ProgressState, ProgressStyle};
 use nostrwire::relay::{self, Received, information_response, is_information_request};
 use nostrwire::{ClientMessage, KindClass, Limitation, RelayInformation};
 use searchnos::app_state::AppState;
@@ -444,6 +444,8 @@ fn current_unix_timestamp() -> u64 {
 use clap::{Args as ClapArgs, Parser, Subcommand};
 
 mod cmd;
+mod progress;
+
 #[derive(Parser, Debug)]
 #[command(about,long_about = None)]
 struct Cli {
@@ -834,13 +836,7 @@ fn import_blocking(common: CommonArgs, args: ImportArgs) -> Result<ImportSummary
     };
 
     let total = count_non_empty_lines(&args.import_path)?;
-    let progress_bar = if total > 0 {
-        let pb = ProgressBar::new(total as u64);
-        pb.set_style(default_progress_style());
-        Some(pb)
-    } else {
-        None
-    };
+    let mut progress = Progress::new(Unit::Events);
 
     let db = common.open_db()?;
 
@@ -869,23 +865,16 @@ fn import_blocking(common: CommonArgs, args: ImportArgs) -> Result<ImportSummary
                 .is_some_and(|kinds| !kinds.contains(&event.kind))
         {
             skipped_kind += 1;
-            if let Some(pb) = progress_bar.as_ref() {
-                pb.inc(1);
-            }
-            continue;
+        } else {
+            insert_event_json(&db, &raw_line)
+                .with_context(|| format!("failed to import event at line {}", idx + 1))?;
+            inserted += 1;
         }
-
-        insert_event_json(&db, &raw_line)
-            .with_context(|| format!("failed to import event at line {}", idx + 1))?;
-        inserted += 1;
-
-        if let Some(pb) = progress_bar.as_ref() {
-            pb.inc(1);
-        }
+        progress.update((inserted + skipped_kind) as u64, Some(total as u64));
     }
 
-    if let Some(pb) = progress_bar {
-        pb.finish_with_message(format!(
+    if total > 0 {
+        progress.finish(format_args!(
             "Imported {inserted} events (skipped {skipped_kind}) into {}",
             common.db_path
         ));
@@ -895,44 +884,6 @@ fn import_blocking(common: CommonArgs, args: ImportArgs) -> Result<ImportSummary
         inserted,
         skipped_kind,
     })
-}
-
-fn default_progress_style() -> ProgressStyle {
-    ProgressStyle::with_template(
-        "{percent:>3}%|{bar:40}| {pos}/{len} [{elapsed_precise}<{eta_precise}, {per_sec_ev}]",
-    )
-    .expect("default progress template must be valid")
-    .with_key(
-        "per_sec_ev",
-        |state: &ProgressState, w: &mut dyn std::fmt::Write| {
-            let _ = write!(w, "{:.2} ev/s", state.per_sec());
-        },
-    )
-}
-
-fn byte_progress_style() -> ProgressStyle {
-    ProgressStyle::with_template(
-        "{percent:>3}%|{bar:40}| {bytes}/{total_bytes} [{elapsed_precise}<{eta_precise}, {bytes_per_sec}]",
-    )
-    .expect("byte progress template must be valid")
-    .with_key(
-        "bytes",
-        |state: &ProgressState, w: &mut dyn std::fmt::Write| {
-            let _ = write!(w, "{}", HumanBytes(state.pos()));
-        },
-    )
-    .with_key(
-        "total_bytes",
-        |state: &ProgressState, w: &mut dyn std::fmt::Write| {
-            let _ = write!(w, "{}", HumanBytes(state.len().unwrap_or(0)));
-        },
-    )
-    .with_key(
-        "bytes_per_sec",
-        |state: &ProgressState, w: &mut dyn std::fmt::Write| {
-            let _ = write!(w, "{}/s", HumanBytes(state.per_sec() as u64));
-        },
-    )
 }
 
 fn count_non_empty_lines(path: &str) -> Result<usize, anyhow::Error> {

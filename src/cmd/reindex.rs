@@ -1,37 +1,27 @@
-use indicatif::ProgressBar;
 use searchnos_db::ReindexProgressPhase;
 
-use crate::{CommonArgs, default_progress_style};
+use crate::CommonArgs;
+use crate::progress::{Progress, Unit};
 
 /// Rebuild partition search and visibility sidecars.
 pub async fn run(common: CommonArgs, force: bool) -> anyhow::Result<()> {
     let db = common.open_db()?;
-    let pb = ProgressBar::new(0);
-    pb.set_style(default_progress_style());
+    let mut progress = Progress::new(Unit::Files);
+    let mut completed = 0;
 
     let stats = db
-        .reindex_with_progress(force, |progress| {
-            pb.set_length(progress.file_total);
-            pb.set_position(progress.file_index.min(progress.file_total));
-            match progress.phase {
-                ReindexProgressPhase::Started => {
-                    pb.set_message(format!("Reindexing {}", progress.path.display()));
-                }
-                ReindexProgressPhase::Finished => {
-                    pb.set_message(format!(
-                        "Reindexed {} events from {}",
-                        progress.events,
-                        progress.path.display()
-                    ));
-                }
-                ReindexProgressPhase::Skipped => {
-                    pb.set_message(format!("Skipped {}", progress.path.display()));
-                }
+        .reindex_with_progress(force, |file| {
+            if matches!(
+                file.phase,
+                ReindexProgressPhase::Finished | ReindexProgressPhase::Skipped
+            ) {
+                completed += 1;
             }
+            progress.update(completed, Some(file.file_total));
         })
         .map_err(|err| anyhow::anyhow!("failed to reindex database: {err}"))?;
 
-    pb.finish_with_message(format!(
+    progress.finish(format_args!(
         "Reindexed {} partition files ({} skipped, {} events)",
         stats.files, stats.skipped_files, stats.events
     ));

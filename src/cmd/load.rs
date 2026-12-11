@@ -3,9 +3,9 @@ use std::io::BufReader;
 use std::path::PathBuf;
 
 use anyhow::{Context, ensure};
-use indicatif::{HumanBytes, ProgressBar};
 
-use crate::{CommonArgs, byte_progress_style, cmd::compact::compact_and_print};
+use crate::progress::{Progress, Unit, format_bytes};
+use crate::{CommonArgs, cmd::compact::compact_and_print};
 
 /// Load stored ndb notes from length-prefixed binary streams.
 pub async fn run(common: CommonArgs, input_paths: Vec<PathBuf>) -> anyhow::Result<()> {
@@ -27,8 +27,7 @@ pub async fn run(common: CommonArgs, input_paths: Vec<PathBuf>) -> anyhow::Resul
 
     let db = common.open_db()?;
 
-    let pb = ProgressBar::new(total_bytes);
-    pb.set_style(byte_progress_style());
+    let mut progress = Progress::new(Unit::Bytes);
 
     let mut total_count = 0u64;
     let mut bytes_read = 0u64;
@@ -36,25 +35,19 @@ pub async fn run(common: CommonArgs, input_paths: Vec<PathBuf>) -> anyhow::Resul
         let file = File::open(input_path)
             .with_context(|| format!("failed to open {}", input_path.display()))?;
         let mut reader = BufReader::new(file);
-        let base_bytes_read = bytes_read;
-
         let count = db
-            .load_events_with_progress(&mut reader, |progress| {
-                pb.set_position((base_bytes_read + progress.bytes_read).min(total_bytes));
+            .load_events_with_progress(&mut reader, |record| {
+                progress.update(bytes_read + record.bytes_read, Some(total_bytes));
             })
             .with_context(|| format!("failed to load events from {}", input_path.display()))?;
 
-        bytes_read = base_bytes_read + *input_bytes;
+        bytes_read += input_bytes;
         total_count += count;
-        pb.set_position(bytes_read.min(total_bytes));
     }
 
-    if total_count == 0 {
-        pb.set_position(total_bytes);
-    }
-    pb.finish_with_message(format!(
+    progress.finish(format_args!(
         "Loaded {total_count} events ({}) from {} files",
-        HumanBytes(bytes_read),
+        format_bytes(bytes_read),
         inputs.len()
     ));
 

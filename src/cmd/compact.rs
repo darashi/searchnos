@@ -1,6 +1,5 @@
-use indicatif::HumanBytes;
-
 use crate::CommonArgs;
+use crate::progress::format_bytes;
 use searchnos_db::SearchnosDB;
 
 /// Compact the current hot event file into per-day partitions.
@@ -19,7 +18,7 @@ pub fn compact_and_print(db: &SearchnosDB) -> anyhow::Result<()> {
     println!(
         "Compacted {} events from {} into {} partition files",
         stats.events,
-        HumanBytes(stats.bytes),
+        format_bytes(stats.bytes),
         stats.files
     );
 

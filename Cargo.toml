@@ -21,7 +21,6 @@ tracing-log = "0.2"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 searchnos-db = { git = "https://github.com/darashi/searchnos-db", default-features = false }
 ndb = { package = "ndb-note-rs", git = "https://github.com/darashi/ndb-note-rs" }
-indicatif = "0.18.4"
 negentropy = "0.5.0"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "ring", "tls12"] }
 webpki-roots = "1.0.12"
