@@ -6,8 +6,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ndb::{NdbNote, NdbNoteBuf};
 use negentropy::{Id, Negentropy, NegentropyStorageVector};
-use nostrwire::{ClientMessage, Filter, NegentropyMessage, RelayMessage, SubscriptionId};
-use searchnos_db::{InsertOptions, SearchnosDB};
+use nostrwire::{
+    ClientMessage, Event, Filter, KindClass, NegentropyMessage, RelayMessage, SubscriptionId,
+};
+use searchnos_db::{InsertOptions, SearchnosDB, SearchnosDBError};
 use tracing::{info, warn};
 
 use crate::relay_client::{ConnectionLost, RelayClient};
@@ -184,38 +186,13 @@ async fn reconcile_unix_day_once(
         );
     }
 
+    let filter = event_filter(range, kinds);
     let total_batches = need_ids.len().div_ceil(FETCH_BATCH_SIZE);
     let mut last_progress_log = Instant::now();
     for (batch_index, chunk) in need_ids.chunks(FETCH_BATCH_SIZE).enumerate() {
         let events = fetch_events_by_ids(connection.socket().await?, chunk).await?;
         let fetched = events.len();
-        for event_json in events {
-            let note = match NdbNoteBuf::from_json(&event_json) {
-                Ok(note) => note,
-                Err(_) => {
-                    stats.invalid += 1;
-                    continue;
-                }
-            };
-            let event = NdbNote::from_bytes(note.as_bytes())?;
-            if event.created_at() < range.since || event.created_at() > range.until {
-                stats.invalid += 1;
-                continue;
-            }
-            if (20_000..30_000).contains(&event.kind()) || !is_allowed_kind(event.kind(), kinds) {
-                stats.invalid += 1;
-                continue;
-            }
-            if seen_ids.insert(*event.id()) {
-                db.insert_event_json(
-                    &event_json,
-                    InsertOptions {
-                        notify_subscribers: false,
-                    },
-                )?;
-                stats.stored += 1;
-            }
-        }
+        store_fetched_events(&db, events, &filter, &mut seen_ids, &mut stats)?;
         let is_last_batch = batch_index + 1 == total_batches;
         if is_last_batch || last_progress_log.elapsed() >= FETCH_PROGRESS_INTERVAL {
             info!(
@@ -234,6 +211,42 @@ async fn reconcile_unix_day_once(
     }
 
     Ok(stats)
+}
+
+fn store_fetched_events(
+    db: &SearchnosDB,
+    events: Vec<Arc<Event>>,
+    filter: &Filter,
+    seen_ids: &mut HashSet<[u8; 32]>,
+    stats: &mut ReconcileStats,
+) -> Result<(), Box<dyn Error>> {
+    for event in events {
+        if KindClass::of(event.kind) == KindClass::Ephemeral || !filter.matches(&event) {
+            stats.invalid += 1;
+            continue;
+        }
+        if seen_ids.contains(&event.id) {
+            continue;
+        }
+        let options = InsertOptions {
+            notify_subscribers: false,
+        };
+        match db.insert_event_json(&event.to_json(), options) {
+            Ok(()) => {
+                seen_ids.insert(event.id);
+                stats.stored += 1;
+            }
+            Err(
+                SearchnosDBError::InvalidSignature(_)
+                | SearchnosDBError::ParseEvent(_)
+                | SearchnosDBError::EncodeEvent(_),
+            ) => {
+                stats.invalid += 1;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
 }
 
 fn is_connection_lost(error: &(dyn Error + 'static)) -> bool {
@@ -355,7 +368,7 @@ async fn reconcile_missing_ids(
 async fn fetch_events_by_ids(
     client: &mut RelayClient,
     ids: &[[u8; 32]],
-) -> Result<Vec<String>, Box<dyn Error>> {
+) -> Result<Vec<Arc<Event>>, Box<dyn Error>> {
     let subscription = SubscriptionId::new(format!("searchnos-fetch-{}", unique_suffix()))?;
     let filter = Filter {
         ids: Some(ids.iter().copied().collect()),
@@ -372,7 +385,7 @@ async fn fetch_events_by_ids(
             RelayMessage::Event {
                 subscription: id,
                 event,
-            } if id == subscription => events.push(event.to_json()),
+            } if id == subscription => events.push(event),
             RelayMessage::Eose {
                 subscription: id, ..
             } if id == subscription => {
@@ -417,13 +430,6 @@ fn event_filter(range: UnixDayRange, kinds: &[u16]) -> Filter {
     }
 }
 
-fn is_allowed_kind(kind: u32, kinds: &[u16]) -> bool {
-    kinds.is_empty()
-        || kinds
-            .iter()
-            .any(|allowed_kind| u32::from(*allowed_kind) == kind)
-}
-
 fn unique_suffix() -> String {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -436,6 +442,45 @@ fn unique_suffix() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_signature_does_not_block_valid_events_in_the_same_batch() {
+        let path =
+            std::env::temp_dir().join(format!("searchnos-sync-{}", getrandom::u64().unwrap()));
+        let db = crate::db_adapter::open_db(path.to_str().unwrap()).unwrap();
+        let first = crate::test_event(1, "first");
+        let second = crate::test_event(1, "second");
+        let mut invalid = first.clone();
+        invalid.sig = [0; 64];
+        let events = vec![
+            Arc::new(invalid),
+            Arc::new(second.clone()),
+            Arc::new(first.clone()),
+            Arc::new(first.clone()),
+        ];
+        let mut stats = ReconcileStats::default();
+        let mut seen = HashSet::new();
+        let range = UnixDayRange {
+            since: 0,
+            until: i64::MAX as u64,
+        };
+
+        store_fetched_events(
+            &db,
+            events,
+            &event_filter(range, &[1]),
+            &mut seen,
+            &mut stats,
+        )
+        .unwrap();
+
+        assert_eq!(stats.invalid, 1);
+        assert_eq!(stats.stored, 2);
+        assert_eq!(seen, HashSet::from([first.id, second.id]));
+        assert_eq!(db.database_stats().unwrap().events, 2);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn event_filter_includes_kinds_when_configured() {
@@ -467,10 +512,21 @@ mod tests {
     }
 
     #[test]
-    fn allowed_kind_matches_configured_kinds() {
-        assert!(is_allowed_kind(1, &[1]));
-        assert!(!is_allowed_kind(0, &[1]));
-        assert!(is_allowed_kind(0, &[]));
+    fn event_filter_matches_configured_kinds_and_day() {
+        let note = crate::test_event(1, "note");
+        let timestamp = note.created_at as u64;
+        let range = UnixDayRange {
+            since: timestamp,
+            until: timestamp,
+        };
+        assert!(event_filter(range, &[1]).matches(&note));
+        assert!(!event_filter(range, &[0]).matches(&note));
+        assert!(event_filter(range, &[]).matches(&note));
+        let later = UnixDayRange {
+            since: timestamp + 1,
+            until: timestamp + 2,
+        };
+        assert!(!event_filter(later, &[1]).matches(&note));
     }
 
     #[test]

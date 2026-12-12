@@ -8,3 +8,12 @@ pub mod negentropy_sync;
 pub mod relay_client;
 pub mod relay_sender;
 pub mod search;
+
+#[cfg(test)]
+fn test_event(kind: u16, content: &str) -> nostrwire::Event {
+    use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};
+    let event = EventBuilder::new(Kind::from(kind), content)
+        .finalize(&Keys::generate())
+        .unwrap();
+    nostrwire::Event::from_json(&event.as_json()).unwrap()
+}
