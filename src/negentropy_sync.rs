@@ -375,7 +375,7 @@ async fn fetch_events_by_ids(
         ..Filter::default()
     };
     client
-        .send(&ClientMessage::req(subscription.clone(), filter))
+        .send(&ClientMessage::req(subscription.clone(), filter.clone()))
         .await?;
 
     let mut events = Vec::new();
@@ -385,7 +385,7 @@ async fn fetch_events_by_ids(
             RelayMessage::Event {
                 subscription: id,
                 event,
-            } if id == subscription => events.push(event),
+            } if id == subscription && filter.matches(&event) => events.push(event),
             RelayMessage::Eose {
                 subscription: id, ..
             } if id == subscription => {
@@ -442,6 +442,19 @@ fn unique_suffix() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fetch_only_returns_requested_event_ids() {
+        let note = crate::test_event(1, "requested");
+        let relay = crate::relay_client::tests::fake_relay(
+            true,
+            vec![crate::test_event(1, "other"), note.clone()],
+        )
+        .await;
+        let mut client = RelayClient::connect(&relay).await.unwrap();
+        let fetched = fetch_events_by_ids(&mut client, &[note.id]).await.unwrap();
+        assert_eq!(fetched, vec![Arc::new(note)]);
+    }
 
     #[test]
     fn invalid_signature_does_not_block_valid_events_in_the_same_batch() {

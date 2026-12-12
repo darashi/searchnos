@@ -111,8 +111,9 @@ async fn run_relay(
         limit: Some(0),
         ..Filter::default()
     };
-    let req = ClientMessage::req(subscription.clone(), filter);
-    client.send(&req).await?;
+    client
+        .send(&ClientMessage::req(subscription.clone(), filter.clone()))
+        .await?;
     tracing::info!(target: LOG_TARGET, relay = %relay, "subscribed");
 
     let mut next_ping = Instant::now() + PING_INTERVAL;
@@ -137,7 +138,7 @@ async fn run_relay(
             RelayMessage::Event {
                 subscription: id,
                 event,
-            } if id == subscription => {
+            } if id == subscription && filter.matches(&event) => {
                 if let Err(err) = event.verify() {
                     tracing::warn!(
                         target: LOG_TARGET,
@@ -170,6 +171,19 @@ async fn run_relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ignores_unrequested_kinds() {
+        let note = crate::test_event(1, "note");
+        let metadata = crate::test_event(0, "{}");
+        let relay =
+            crate::relay_client::tests::fake_relay(true, vec![note, metadata.clone()]).await;
+        let (tx, mut rx) = mpsc::channel(2);
+        let err = run_relay(&relay, &[0], &tx).await.unwrap_err();
+        assert!(err.to_string().contains("test complete"));
+        assert_eq!(rx.try_recv().unwrap().1.id, metadata.id);
+        assert!(rx.is_empty());
+    }
 
     #[tokio::test]
     async fn retries_failed_event_but_skips_duplicates_after_success() {

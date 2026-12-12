@@ -240,18 +240,19 @@ fn tls_config() -> Arc<ClientConfig> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nostrwire::relay;
     use tokio::net::TcpListener;
 
-    /// A relay that accepts one client and answers its Pings only when `answer_pings`.
-    async fn fake_relay(answer_pings: bool) -> String {
+    /// Reply with the supplied events even when they don't match the request.
+    pub(crate) async fn fake_relay(answer_pings: bool, events: Vec<nostrwire::Event>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut connection = relay::Connection::default();
+            let mut encoder = None;
             let mut buffer = vec![0; 4096];
             loop {
                 let n = match socket.read(&mut buffer).await {
@@ -261,8 +262,31 @@ mod tests {
                 let mut input = &buffer[..n];
                 while let Some(received) = connection.receive(&mut input) {
                     match received {
-                        relay::Received::Opened { response, .. } => {
+                        relay::Received::Opened {
+                            response,
+                            encoder: opened,
+                            ..
+                        } => {
+                            encoder = Some(opened);
                             socket.write_all(&response).await.unwrap();
+                        }
+                        relay::Received::Message {
+                            message: ClientMessage::Req { subscription, .. },
+                            ..
+                        } => {
+                            let encoder = encoder.as_mut().unwrap();
+                            let mut frames = Vec::new();
+                            for event in &events {
+                                frames.extend(encoder.frame(&RelayMessage::event(
+                                    subscription.clone(),
+                                    event.clone(),
+                                )));
+                            }
+                            frames.extend(encoder.frame(&RelayMessage::eose(subscription.clone())));
+                            frames.extend(
+                                encoder.frame(&RelayMessage::closed(subscription, "test complete")),
+                            );
+                            socket.write_all(&frames).await.unwrap();
                         }
                         relay::Received::Write(pong) if answer_pings => {
                             socket.write_all(&pong).await.unwrap();
@@ -276,7 +300,7 @@ mod tests {
     }
 
     async fn pong_deadline_after_ping(answer_pings: bool) -> Option<Instant> {
-        let mut client = RelayClient::connect(&fake_relay(answer_pings).await)
+        let mut client = RelayClient::connect(&fake_relay(answer_pings, vec![]).await)
             .await
             .unwrap();
         client.ping().await.unwrap();
