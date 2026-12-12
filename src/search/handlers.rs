@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, broadcast, oneshot, watch};
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::Instrument;
 use unicode_normalization::UnicodeNormalization;
@@ -15,21 +15,23 @@ pub const DEFAULT_SEARCH_LIMIT: u64 = 100;
 pub const MAX_SEARCH_LIMIT: u64 = 1000;
 const SECONDS_PER_DAY: u64 = 86_400;
 
-pub struct SubscriptionHandle {
+struct SubscriptionHandle {
     cancel: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl SubscriptionHandle {
-    async fn shutdown(self) -> Result<(), tokio::task::JoinError> {
+    async fn shutdown(self, id: &SubscriptionId) {
         let _ = self.cancel.send(true);
-        self.task.await
+        if let Err(err) = self.task.await {
+            tracing::debug!(error = %err, subscription = %id, "subscription task terminated with error");
+        }
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct SubscriptionManager {
-    inner: Arc<Mutex<HashMap<SubscriptionId, SubscriptionHandle>>>,
+    active: HashMap<SubscriptionId, SubscriptionHandle>,
 }
 
 impl SubscriptionManager {
@@ -37,61 +39,16 @@ impl SubscriptionManager {
         Self::default()
     }
 
-    async fn len_if_new(&self, subscription_id: &SubscriptionId) -> Option<usize> {
-        let guard = self.inner.lock().await;
-        if guard.contains_key(subscription_id) {
-            None
-        } else {
-            Some(guard.len())
+    pub async fn stop(&mut self, id: &SubscriptionId) {
+        if let Some(handle) = self.active.remove(id) {
+            handle.shutdown(id).await;
         }
     }
 
-    async fn replace(
-        &self,
-        subscription_id: SubscriptionId,
-        handle: SubscriptionHandle,
-    ) -> Result<(), tokio::task::JoinError> {
-        let previous = {
-            let mut guard = self.inner.lock().await;
-            guard.remove(&subscription_id)
-        };
-
-        if let Some(old_handle) = previous {
-            old_handle.shutdown().await?;
-        }
-
-        let mut guard = self.inner.lock().await;
-        guard.insert(subscription_id, handle);
-        Ok(())
-    }
-
-    pub async fn close(&self, addr: ClientAddr, subscription_id: &SubscriptionId) {
-        log_close(&addr, subscription_id);
-
-        let handle = {
-            let mut guard = self.inner.lock().await;
-            guard.remove(subscription_id)
-        };
-
-        if let Some(handle) = handle
-            && let Err(err) = handle.shutdown().await
-        {
-            tracing::debug!(
-                error = %err,
-                subscription = %subscription_id,
-                "subscription task terminated with error"
-            );
-        }
-    }
-
-    pub async fn close_all(&self, addr: ClientAddr) {
-        let ids = {
-            let guard = self.inner.lock().await;
-            guard.keys().cloned().collect::<Vec<_>>()
-        };
-
-        for subscription_id in ids {
-            self.close(addr.clone(), &subscription_id).await;
+    pub async fn close_all(&mut self, addr: ClientAddr) {
+        for (id, handle) in self.active.drain() {
+            log_close(&addr, &id);
+            handle.shutdown(&id).await;
         }
     }
 }
@@ -108,29 +65,14 @@ async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn wait_for_start(
-    start_rx: &mut oneshot::Receiver<()>,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> bool {
-    tokio::select! {
-        biased;
-        _ = wait_for_cancel(cancel_rx) => false,
-        result = start_rx => result.is_ok(),
-    }
-}
-
 fn spawn_subscription_task(
     state: Arc<AppState>,
     sender: RelaySender,
     subscription_id: SubscriptionId,
     filters: Filters,
-    mut start_rx: oneshot::Receiver<()>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if !wait_for_start(&mut start_rx, &mut cancel_rx).await {
-            return;
-        }
         if *cancel_rx.borrow() {
             return;
         }
@@ -408,7 +350,7 @@ fn current_unix_timestamp() -> u64 {
 pub async fn handle_req(
     state: Arc<AppState>,
     sender: RelaySender,
-    subscriptions: SubscriptionManager,
+    subscriptions: &mut SubscriptionManager,
     subscription_id: &SubscriptionId,
     mut filters: Filters,
 ) -> Result<(), ClientMessageError> {
@@ -417,9 +359,10 @@ pub async fn handle_req(
 
     let subscription_id = subscription_id.clone();
     async move {
-        if let Some(num_ongoing_subscriptions) = subscriptions.len_if_new(&subscription_id).await
-            && num_ongoing_subscriptions + 1 > state.max_subscriptions
-        {
+        // Join the previous task before reusing its ID, even if the new request is rejected.
+        subscriptions.stop(&subscription_id).await;
+        let num_ongoing_subscriptions = subscriptions.active.len();
+        if num_ongoing_subscriptions >= state.max_subscriptions {
             return Err(ClientMessageError::closed(
                 subscription_id.clone(),
                 format!(
@@ -443,33 +386,11 @@ pub async fn handle_req(
 
         let filters =
             normalize_search_filters(filters, state.search_days, current_unix_timestamp());
-
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let (start_tx, start_rx) = oneshot::channel();
-        let task = spawn_subscription_task(
-            state.clone(),
-            sender.clone(),
-            subscription_id.clone(),
-            filters,
-            start_rx,
-            cancel_rx,
-        );
-
-        let handle = SubscriptionHandle {
-            cancel: cancel_tx,
-            task,
-        };
-
-        if let Err(err) = subscriptions.replace(subscription_id.clone(), handle).await {
-            tracing::debug!(
-                error = %err,
-                subscription = %subscription_id,
-                "previous subscription task terminated with error"
-            );
-            return Ok(());
-        }
-
-        let _ = start_tx.send(());
+        let (cancel, cancel_rx) = watch::channel(false);
+        let task =
+            spawn_subscription_task(state, sender, subscription_id.clone(), filters, cancel_rx);
+        let handle = SubscriptionHandle { cancel, task };
+        subscriptions.active.insert(subscription_id, handle);
 
         Ok(())
     }
@@ -478,11 +399,12 @@ pub async fn handle_req(
 }
 
 pub async fn handle_close(
-    subscriptions: SubscriptionManager,
+    subscriptions: &mut SubscriptionManager,
     addr: ClientAddr,
     subscription_id: &SubscriptionId,
 ) {
-    subscriptions.close(addr, subscription_id).await;
+    log_close(&addr, subscription_id);
+    subscriptions.stop(subscription_id).await;
 }
 
 #[cfg(test)]
@@ -548,16 +470,5 @@ mod tests {
         let normalized = normalize_search_filters(filters, None, 0);
 
         assert_eq!(normalized[0].since, None);
-    }
-
-    #[tokio::test]
-    async fn wait_for_start_stops_waiting_when_cancelled() {
-        let (_start_tx, mut start_rx) = oneshot::channel();
-        let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        let task = tokio::spawn(async move { wait_for_start(&mut start_rx, &mut cancel_rx).await });
-
-        cancel_tx.send(true).unwrap();
-
-        assert!(!task.await.unwrap());
     }
 }

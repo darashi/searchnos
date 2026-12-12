@@ -39,7 +39,7 @@ const READ_BUFFER_BYTES: usize = 16 * 1024;
 async fn process_message(
     state: Arc<AppState>,
     sender: RelaySender,
-    subscriptions: SubscriptionManager,
+    subscriptions: &mut SubscriptionManager,
     addr: ClientAddr,
     client_message: ClientMessage,
 ) -> Result<(), ClientMessageError> {
@@ -47,18 +47,9 @@ async fn process_message(
         ClientMessage::Req {
             subscription,
             filters,
-        } => {
-            handle_req(
-                state.clone(),
-                sender.clone(),
-                subscriptions.clone(),
-                &subscription,
-                filters,
-            )
-            .await
-        }
+        } => handle_req(state, sender, subscriptions, &subscription, filters).await,
         ClientMessage::Close(subscription_id) => {
-            handle_close(subscriptions.clone(), addr.clone(), &subscription_id).await;
+            handle_close(subscriptions, addr, &subscription_id).await;
             Ok(())
         }
         ClientMessage::Event(event) => {
@@ -134,7 +125,7 @@ struct Session {
 
 impl Session {
     /// Handle what the client sent. Returns false once the connection is over.
-    async fn receive(&self, connection: &mut relay::Connection, mut input: &[u8]) -> bool {
+    async fn receive(&mut self, connection: &mut relay::Connection, mut input: &[u8]) -> bool {
         while let Some(received) = connection.receive(&mut input) {
             let result = match received {
                 Received::Message { message, text } => {
@@ -142,7 +133,7 @@ impl Session {
                     match process_message(
                         self.state.clone(),
                         self.sender.clone(),
-                        self.subscriptions.clone(),
+                        &mut self.subscriptions,
                         self.addr.clone(),
                         message,
                     )
@@ -154,6 +145,9 @@ impl Session {
                 }
                 Received::Invalid { reply, error, .. } => {
                     tracing::debug!(%error, "received invalid message");
+                    if let nostrwire::RelayMessage::Closed { subscription, .. } = &reply {
+                        self.subscriptions.stop(subscription).await;
+                    }
                     self.sender.relay_message(reply).await
                 }
                 Received::Write(bytes) => self.sender.bytes(bytes).await,
@@ -299,7 +293,7 @@ async fn handle_socket(stream: TcpStream, socket_addr: SocketAddr, state: Arc<Ap
         tracing::info!(active_connections, "new websocket connection");
         let (sender, _writer) = RelaySender::spawn(writer, upgrade.encoder);
         let pinger = spawn_pinger(state.clone(), sender.clone(), Span::current());
-        let session = Session {
+        let mut session = Session {
             state: state.clone(),
             sender,
             subscriptions: SubscriptionManager::new(),
@@ -1236,6 +1230,76 @@ mod tests {
         assert!(response.contains("OK latest_event_age_seconds="));
 
         join_handle.abort();
+    }
+
+    // Exercise the WebSocket parser and the subscription limit without a TCP listener.
+    async fn check_subscription_replies(requests: &[(&str, &str, usize)]) {
+        let common = CommonArgs {
+            db_path: std::env::temp_dir()
+                .join(format!(
+                    "searchnos-subscriptions-{}",
+                    getrandom::u64().unwrap()
+                ))
+                .display()
+                .to_string(),
+            compact_workers: None,
+        };
+        let mut args = default_serve_args(0);
+        args.max_subscriptions = 1;
+        args.max_filters = 2;
+        let (mut relay, encoder) = relay::Connection::upgraded();
+        let (mut client, mut client_encoder) = nostrwire::client::Connection::upgraded([0; 32]);
+        let (mut reader, writer) = tokio::io::duplex(4096);
+        let (sender, _writer) = RelaySender::spawn(writer, encoder);
+        let mut session = Session {
+            state: app(&common, &args).await.unwrap(),
+            sender,
+            subscriptions: SubscriptionManager::new(),
+            addr: ClientAddr::new("127.0.0.1:1".parse().unwrap(), None),
+        };
+        for &(request, expected, receivers) in requests {
+            assert!(
+                session
+                    .receive(&mut relay, &client_encoder.text(request))
+                    .await
+            );
+            let mut buffer = [0; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(2), reader.read(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut input = &buffer[..n];
+            let Some(nostrwire::client::Received::Message { text, .. }) =
+                client.receive(&mut input)
+            else {
+                panic!("missing reply to {request}");
+            };
+            let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(reply[0], expected, "{request} returned {text}");
+            let request: serde_json::Value = serde_json::from_str(request).unwrap();
+            assert_eq!(reply[1], request[1]);
+            assert_eq!(
+                session.state.ephemeral_events.receiver_count(),
+                receivers,
+                "{request}"
+            );
+            assert!(input.is_empty());
+        }
+        session.subscriptions.close_all(session.addr.clone()).await;
+        std::fs::remove_dir_all(&common.db_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_replacement_stops_the_previous_subscription() {
+        let subscribe = (r#"["REQ","a",{"search":"hello","limit":0}]"#, "EOSE", 1);
+        let next = (r#"["REQ","b",{"search":"other"}]"#, "EOSE", 1);
+        for rejected in [
+            r#"["REQ","a",{}]"#,
+            r#"["REQ","a",{"search":"x"},{"search":"y"},{"search":"z"}]"#,
+            r#"["REQ","a",{"kinds":"invalid"}]"#,
+        ] {
+            check_subscription_replies(&[subscribe, (rejected, "CLOSED", 0), next]).await;
+        }
     }
 
     #[tokio::test]
