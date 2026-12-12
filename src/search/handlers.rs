@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tracing::Instrument;
 use unicode_normalization::UnicodeNormalization;
@@ -16,13 +16,13 @@ pub const MAX_SEARCH_LIMIT: u64 = 1000;
 const SECONDS_PER_DAY: u64 = 86_400;
 
 struct SubscriptionHandle {
-    cancel: watch::Sender<bool>,
+    cancel: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 
 impl SubscriptionHandle {
     async fn shutdown(self, id: &SubscriptionId) {
-        let _ = self.cancel.send(true);
+        let _ = self.cancel.send(());
         if let Err(err) = self.task.await {
             tracing::debug!(error = %err, subscription = %id, "subscription task terminated with error");
         }
@@ -45,22 +45,21 @@ impl SubscriptionManager {
         }
     }
 
+    async fn prepare_request(&mut self, id: &SubscriptionId) -> usize {
+        // Join the previous task before reusing its ID, even if the new request is rejected.
+        for (key, handle) in self
+            .active
+            .extract_if(|key, handle| key == id || handle.cancel.is_closed())
+        {
+            handle.shutdown(&key).await;
+        }
+        self.active.len()
+    }
+
     pub async fn close_all(&mut self, addr: ClientAddr) {
         for (id, handle) in self.active.drain() {
             log_close(&addr, &id);
             handle.shutdown(&id).await;
-        }
-    }
-}
-
-async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
-    loop {
-        if *cancel_rx.borrow() {
-            return;
-        }
-
-        if cancel_rx.changed().await.is_err() {
-            return;
         }
     }
 }
@@ -70,120 +69,94 @@ fn spawn_subscription_task(
     sender: RelaySender,
     subscription_id: SubscriptionId,
     filters: Filters,
-    mut cancel_rx: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        if *cancel_rx.borrow() {
-            return;
-        }
-        if filters.is_empty() {
-            if let Err(err) = send_eose(&sender, &subscription_id).await {
-                tracing::warn!(error = %err, subscription = %subscription_id, "failed to deliver EOSE");
-            }
-            return;
-        }
-
-        let mut ephemeral_events = state.ephemeral_events.subscribe();
-        let started_at = Instant::now();
-        let filters_json = filters.to_json();
-        let mut subscription = match state.db.clone().subscribe(&filters_json) {
-            Ok(subscription) => subscription,
-            Err(err) => {
-                let message = format!("error: failed to subscribe: {err}");
-                if let Err(send_err) = send_closed(&sender, &subscription_id, &message).await {
-                    tracing::warn!(
-                        error = %send_err,
-                        subscription = %subscription_id,
-                        "failed to deliver CLOSED"
-                    );
-                }
-                return;
-            }
+) -> SubscriptionHandle {
+    let (cancel, cancelled) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        // Dropping the receiver marks this slot as finished before CLOSED can reach the client.
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => return,
+            result = run_subscription(&state, &sender, &subscription_id, &filters) => result,
         };
+        match result {
+            Ok(Some(reason)) => {
+                if let Err(err) = sender.closed(subscription_id.clone(), &reason).await {
+                    tracing::warn!(error = %err, subscription = %subscription_id, "failed to deliver CLOSED");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, subscription = %subscription_id, "failed to deliver subscription message")
+            }
+        }
+    });
+    SubscriptionHandle { cancel, task }
+}
 
-        let mut hits = 0usize;
-        let mut snapshot_complete = false;
+async fn run_subscription(
+    state: &AppState,
+    sender: &RelaySender,
+    subscription_id: &SubscriptionId,
+    filters: &Filters,
+) -> anyhow::Result<Option<String>> {
+    let mut ephemeral_events = state.ephemeral_events.subscribe();
+    let started_at = Instant::now();
+    let filters_json = filters.to_json();
+    let mut subscription = match state.db.subscribe(&filters_json) {
+        Ok(subscription) => subscription,
+        Err(err) => return Ok(Some(format!("error: failed to subscribe: {err}"))),
+    };
+    let mut hits = 0usize;
+    let mut snapshot_complete = false;
 
-        loop {
-            tokio::select! {
-                item = subscription.next() => {
-                    match item {
-                        Some(searchnos_db::StreamItem::Event(event_json)) => {
-                            if !snapshot_complete {
-                                if is_ephemeral_event_json(&event_json) {
-                                    continue;
-                                }
-                                hits += 1;
+    loop {
+        tokio::select! {
+            item = subscription.next() => {
+                match item {
+                    Some(searchnos_db::StreamItem::Event(event_json)) => {
+                        if !snapshot_complete {
+                            if is_ephemeral_event_json(&event_json) {
+                                continue;
                             }
-                            if let Err(err) = send_event_json(&sender, &subscription_id, event_json).await {
-                                tracing::warn!(
-                                    error = %err,
-                                    subscription = %subscription_id,
-                                    "failed to deliver subscription event"
-                                );
-                                return;
-                            }
+                            hits += 1;
                         }
-                        Some(searchnos_db::StreamItem::Eose) => {
-                            snapshot_complete = true;
-                            let elapsed_ms = duration_to_ms(started_at.elapsed());
-                            tracing::info!(
-                                filters = %filters_json,
-                                hits,
-                                elapsed_ms,
-                                "search results sent"
-                            );
-                            if let Err(err) = send_eose(&sender, &subscription_id).await {
-                                tracing::warn!(
-                                    error = %err,
-                                    subscription = %subscription_id,
-                                    "failed to deliver EOSE"
-                                );
-                                break;
-                            }
-                        }
-                        None => {
-                            let message = if snapshot_complete {
-                                "error: subscription dropped: too slow to receive live events"
-                            } else {
-                                "error: failed to subscribe: subscription ended before EOSE"
-                            };
-                            if let Err(send_err) = send_closed(&sender, &subscription_id, message).await {
-                                tracing::warn!(
-                                    error = %send_err,
-                                    subscription = %subscription_id,
-                                    "failed to deliver CLOSED"
-                                );
-                            }
-                            break;
-                        }
+                        send_event_json(sender, subscription_id, event_json).await?;
+                    }
+                    Some(searchnos_db::StreamItem::Eose) => {
+                        snapshot_complete = true;
+                        let elapsed_ms = duration_to_ms(started_at.elapsed());
+                        tracing::info!(
+                            filters = %filters_json,
+                            hits,
+                            elapsed_ms,
+                            "search results sent"
+                        );
+                        sender.eose(subscription_id.clone()).await?;
+                    }
+                    None => {
+                        let message = if snapshot_complete {
+                            "error: subscription dropped: too slow to receive live events"
+                        } else {
+                            "error: failed to subscribe: subscription ended before EOSE"
+                        };
+                        return Ok(Some(message.to_owned()));
                     }
                 }
-                result = ephemeral_events.recv(), if snapshot_complete => {
-                    match result {
-                        Ok(event) if matches_ephemeral_event(&filters, &event) => {
-                            if let Err(err) = send_event_json(&sender, &subscription_id, event.to_json()).await {
-                                tracing::warn!(error = %err, subscription = %subscription_id, "failed to deliver ephemeral event");
-                                return;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let message = "error: ephemeral event stream lagged";
-                            if let Err(err) = send_closed(&sender, &subscription_id, message).await {
-                                tracing::warn!(error = %err, subscription = %subscription_id, "failed to deliver CLOSED");
-                            }
-                            return;
-                        }
-                        Err(broadcast::error::RecvError::Closed) => return,
+            }
+            result = ephemeral_events.recv(), if snapshot_complete => {
+                match result {
+                    Ok(event) if matches_ephemeral_event(filters, &event) => {
+                        send_event_json(sender, subscription_id, event.to_json()).await?;
                     }
-                }
-                _ = wait_for_cancel(&mut cancel_rx) => {
-                    return;
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        return Ok(Some("error: ephemeral event stream lagged".to_owned()));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(None),
                 }
             }
         }
-    })
+    }
 }
 
 fn is_ephemeral_event_json(event_json: &str) -> bool {
@@ -225,18 +198,6 @@ async fn send_event_json(
     sender.event_json(subscription_id, event_json).await?;
     tokio::task::yield_now().await;
     Ok(())
-}
-
-async fn send_eose(sender: &RelaySender, subscription_id: &SubscriptionId) -> anyhow::Result<()> {
-    sender.eose(subscription_id.clone()).await
-}
-
-async fn send_closed(
-    sender: &RelaySender,
-    subscription_id: &SubscriptionId,
-    message: &str,
-) -> anyhow::Result<()> {
-    sender.closed(subscription_id.clone(), message).await
 }
 
 fn duration_to_ms(duration: Duration) -> u64 {
@@ -359,9 +320,7 @@ pub async fn handle_req(
 
     let subscription_id = subscription_id.clone();
     async move {
-        // Join the previous task before reusing its ID, even if the new request is rejected.
-        subscriptions.stop(&subscription_id).await;
-        let num_ongoing_subscriptions = subscriptions.active.len();
+        let num_ongoing_subscriptions = subscriptions.prepare_request(&subscription_id).await;
         if num_ongoing_subscriptions >= state.max_subscriptions {
             return Err(ClientMessageError::closed(
                 subscription_id.clone(),
@@ -384,12 +343,13 @@ pub async fn handle_req(
             return Err(ClientMessageError::closed(subscription_id.clone(), message));
         }
 
+        if filters.is_empty() {
+            sender.eose(subscription_id).await?;
+            return Ok(());
+        }
         let filters =
             normalize_search_filters(filters, state.search_days, current_unix_timestamp());
-        let (cancel, cancel_rx) = watch::channel(false);
-        let task =
-            spawn_subscription_task(state, sender, subscription_id.clone(), filters, cancel_rx);
-        let handle = SubscriptionHandle { cancel, task };
+        let handle = spawn_subscription_task(state, sender, subscription_id.clone(), filters);
         subscriptions.active.insert(subscription_id, handle);
 
         Ok(())

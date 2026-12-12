@@ -1303,6 +1303,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finished_subscriptions_release_their_slots() {
+        check_subscription_replies(&[
+            (
+                r#"["REQ","bad",{"search":"hello","unknown":1}]"#,
+                "CLOSED",
+                0,
+            ),
+            (r#"["REQ","empty",{"kinds":[]}]"#, "EOSE", 0),
+            (r#"["REQ","a",{"search":"hello","limit":0}]"#, "EOSE", 1),
+            (r#"["REQ","a",{"search":"world"}]"#, "EOSE", 1),
+            (r#"["REQ","b",{"search":"other"}]"#, "CLOSED", 1),
+        ])
+        .await;
+    }
+
+    #[tokio::test]
     async fn event_messages_are_rejected_by_default() {
         check_event_submission(false).await;
     }
