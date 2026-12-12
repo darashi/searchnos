@@ -99,7 +99,14 @@ async fn run_subscription(
     subscription_id: &SubscriptionId,
     filters: &Filters,
 ) -> anyhow::Result<Option<String>> {
-    let mut ephemeral_events = state.ephemeral_events.subscribe();
+    let include_ephemeral = filters.iter().any(|filter| {
+        filter.kinds.as_ref().is_none_or(|kinds| {
+            kinds
+                .iter()
+                .any(|&kind| KindClass::of(kind) == KindClass::Ephemeral)
+        })
+    });
+    let mut ephemeral_events = include_ephemeral.then(|| state.ephemeral_events.subscribe());
     let started_at = Instant::now();
     let filters_json = filters.to_json();
     let mut subscription = match state.db.subscribe(&filters_json) {
@@ -143,7 +150,12 @@ async fn run_subscription(
                     }
                 }
             }
-            result = ephemeral_events.recv(), if snapshot_complete => {
+            result = async {
+                match &mut ephemeral_events {
+                    Some(events) => events.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if snapshot_complete => {
                 match result {
                     Ok(event) if matches_ephemeral_event(filters, &event) => {
                         send_event_json(sender, subscription_id, event.to_json()).await?;

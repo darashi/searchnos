@@ -1319,6 +1319,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_subscribe_to_ephemeral_events_when_a_filter_can_match_them() {
+        check_subscription_replies(&[
+            (r#"["REQ","a",{"search":"hello","kinds":[1]}]"#, "EOSE", 0),
+            (
+                r#"["REQ","a",{"search":"hello","kinds":[1,20000]}]"#,
+                "EOSE",
+                1,
+            ),
+            (
+                r#"["REQ","a",{"search":"hello","kinds":[30023]}]"#,
+                "EOSE",
+                0,
+            ),
+            (
+                r#"["REQ","a",{"search":"a","kinds":[1]},{"search":"b","kinds":[29999]}]"#,
+                "EOSE",
+                1,
+            ),
+            (r#"["REQ","a",{"search":"hello"}]"#, "EOSE", 1),
+        ])
+        .await;
+    }
+
+    #[tokio::test]
     async fn event_messages_are_rejected_by_default() {
         check_event_submission(false).await;
     }
