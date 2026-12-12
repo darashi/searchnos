@@ -28,8 +28,7 @@ pub fn spawn_fetcher(
         return None;
     }
 
-    let kind_list = kinds.clone();
-    tracing::info!(target: LOG_TARGET, relays = ?relays, kinds = ?kind_list, "starting");
+    tracing::info!(target: LOG_TARGET, relays = ?relays, kinds = ?kinds, "starting");
     let (events_tx, events_rx) = mpsc::channel(1024);
     for relay in relays {
         let events_tx = events_tx.clone();
@@ -51,23 +50,21 @@ pub fn spawn_fetcher(
         });
     }
 
-    Some(tokio::spawn(ingest(state, events_rx)))
+    Some(tokio::spawn(ingest(events_rx, async move |event| {
+        handle_update(state.clone(), event).await
+    })))
 }
 
-async fn ingest(state: Arc<AppState>, mut events: mpsc::Receiver<(String, Arc<Event>)>) {
+async fn ingest(
+    mut events: mpsc::Receiver<(String, Arc<Event>)>,
+    mut update: impl AsyncFnMut(&Event) -> anyhow::Result<()>,
+) {
     let mut seen = HashSet::new();
     let mut order = VecDeque::new();
     while let Some((relay, event)) = events.recv().await {
-        if !seen.insert(event.id) {
+        if seen.contains(&event.id) {
             continue;
         }
-        order.push_back(event.id);
-        if order.len() > SEEN_CAPACITY
-            && let Some(oldest) = order.pop_front()
-        {
-            seen.remove(&oldest);
-        }
-
         tracing::debug!(
             target: LOG_TARGET,
             relay = %relay,
@@ -76,13 +73,22 @@ async fn ingest(state: Arc<AppState>, mut events: mpsc::Receiver<(String, Arc<Ev
             "received event"
         );
 
-        if let Err(err) = handle_update(state.clone(), &event).await {
+        if let Err(err) = update(&event).await {
             tracing::error!(
                 target: LOG_TARGET,
                 id = %nostrwire::hex::encode(&event.id),
                 error = %err,
                 "failed to ingest event"
             );
+            continue;
+        }
+
+        seen.insert(event.id);
+        order.push_back(event.id);
+        if order.len() > SEEN_CAPACITY
+            && let Some(oldest) = order.pop_front()
+        {
+            seen.remove(&oldest);
         }
     }
 }
@@ -158,5 +164,31 @@ async fn run_relay(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retries_failed_event_but_skips_duplicates_after_success() {
+        let event = Arc::new(crate::test_event(1, "retry"));
+        let (tx, rx) = mpsc::channel(3);
+        for relay in ["first", "second", "third"] {
+            tx.send((relay.to_owned(), event.clone())).await.unwrap();
+        }
+        drop(tx);
+
+        let mut attempts = 0;
+        ingest(rx, async |_| {
+            attempts += 1;
+            if attempts == 1 {
+                anyhow::bail!("temporary write failure");
+            }
+            Ok(())
+        })
+        .await;
+        assert_eq!(attempts, 2);
     }
 }
