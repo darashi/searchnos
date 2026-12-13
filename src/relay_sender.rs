@@ -3,6 +3,10 @@ use nostrwire::{RelayMessage, SubscriptionId};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tracing::Instrument;
+
+use crate::SOCKET_WRITE_TIMEOUT;
 
 const OUTBOX_CAPACITY: usize = 64;
 
@@ -28,7 +32,7 @@ impl RelaySender {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let (outbox, mut inbox) = mpsc::channel(OUTBOX_CAPACITY);
-        let task = tokio::spawn(async move {
+        let write_frames = async move {
             while let Some(outgoing) = inbox.recv().await {
                 let (bytes, close) = match outgoing {
                     Outgoing::Message(message) => (encoder.frame(&message), false),
@@ -46,17 +50,25 @@ impl RelaySender {
                     Outgoing::Bytes(bytes) => (bytes, false),
                     Outgoing::Close(bytes) => (bytes, true),
                 };
-                if let Err(err) = writer.write_all(&bytes).await {
-                    tracing::debug!(error = %err, "failed to write to client");
-                    return;
+                // A partial frame cannot be retried on this connection.
+                match timeout(SOCKET_WRITE_TIMEOUT, writer.write_all(&bytes)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "failed to write to client");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!("client write timed out");
+                        return;
+                    }
                 }
                 if close {
-                    let _ = writer.shutdown().await;
-                    return;
+                    break;
                 }
             }
-            let _ = writer.shutdown().await;
-        });
+            let _ = timeout(SOCKET_WRITE_TIMEOUT, writer.shutdown()).await;
+        };
+        let task = tokio::spawn(write_frames.in_current_span());
         (Self { outbox }, task)
     }
 

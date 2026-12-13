@@ -9,6 +9,8 @@ pub mod relay_client;
 pub mod relay_sender;
 pub mod search;
 
+const SOCKET_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[cfg(test)]
 fn test_event(kind: u16, content: &str) -> nostrwire::Event {
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};

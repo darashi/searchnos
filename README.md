@@ -70,6 +70,14 @@ This endpoint checks the age of the newest event stored in the database and
 returns `503 Service Unavailable` when no events are stored or the newest event
 is older than `HEALTH_MAX_EVENT_AGE_SECONDS` (default: `300`).
 
+## Connection timeouts
+
+Incoming HTTP requests and WebSocket upgrades have a 10-second deadline,
+including the response. Outbound relay connections have 30 seconds to
+connect and complete the WebSocket upgrade. After the upgrade, a write
+that takes longer than 30 seconds closes the connection. Idle subscriptions
+can stay open while waiting for new events.
+
 ## Configuration
 
 See `.env.example` for sample settings. Docker reads `.env` through

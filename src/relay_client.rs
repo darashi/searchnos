@@ -13,6 +13,8 @@ use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
+use crate::SOCKET_WRITE_TIMEOUT;
+
 const READ_BUFFER_BYTES: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Some relays, such as nostr.wine, refuse a handshake without one.
@@ -44,6 +46,8 @@ pub struct RelayClient {
     encoder: client::Encoder,
     received: VecDeque<RelayMessage>,
     outgoing: Vec<u8>,
+    // Keep the deadline across cancellations of recv, including a pending TLS flush.
+    write_deadline: Option<Instant>,
     closed: Option<String>,
     /// The payload and send time of the last Ping whose Pong has not arrived.
     unanswered_ping: Option<([u8; 8], Instant)>,
@@ -106,6 +110,7 @@ impl RelayClient {
                             encoder,
                             received: VecDeque::new(),
                             outgoing: Vec::new(),
+                            write_deadline: None,
                             closed: None,
                             unanswered_ping: None,
                             pings_sent: 0,
@@ -213,6 +218,20 @@ impl RelayClient {
     }
 
     async fn write_outgoing(&mut self) -> Result<(), ConnectionLost> {
+        if self.outgoing.is_empty() && self.write_deadline.is_none() {
+            return Ok(());
+        }
+        let deadline = *self
+            .write_deadline
+            .get_or_insert_with(|| Instant::now() + SOCKET_WRITE_TIMEOUT);
+        tokio::time::timeout_at(deadline, self.flush_outgoing())
+            .await
+            .map_err(|_| ConnectionLost::new("relay write timed out"))??;
+        self.write_deadline = None;
+        Ok(())
+    }
+
+    async fn flush_outgoing(&mut self) -> Result<(), ConnectionLost> {
         let lost = |err: std::io::Error| ConnectionLost(err.to_string());
         while !self.outgoing.is_empty() {
             let n = self.socket.write(&self.outgoing).await.map_err(lost)?;
@@ -248,6 +267,35 @@ pub(crate) mod tests {
     use super::*;
     use nostrwire::relay;
     use tokio::net::TcpListener;
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_write_keeps_its_original_deadline() {
+        let (socket, _peer) = tokio::io::duplex(1);
+        let (connection, encoder) = client::Connection::upgraded([0; 32]);
+        let mut client = RelayClient {
+            url: "ws://localhost/".to_owned(),
+            socket: Box::new(socket),
+            connection,
+            encoder,
+            received: VecDeque::new(),
+            outgoing: Vec::new(),
+            write_deadline: None,
+            closed: None,
+            unanswered_ping: None,
+            pings_sent: 0,
+            buffer: vec![0; READ_BUFFER_BYTES],
+        };
+
+        let start = Instant::now();
+        assert!(
+            tokio::time::timeout(SOCKET_WRITE_TIMEOUT / 2, client.ping())
+                .await
+                .is_err()
+        );
+        let err = client.recv().await.unwrap_err();
+        assert_eq!(err.0, "relay write timed out");
+        assert_eq!(start.elapsed(), SOCKET_WRITE_TIMEOUT);
+    }
 
     /// Reply with the supplied events even when they don't match the request.
     pub(crate) async fn fake_relay(answer_pings: bool, events: Vec<nostrwire::Event>) -> String {

@@ -27,14 +27,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, net::SocketAddr, sync::Arc};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 use tracing::{Instrument, Span};
 
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 const READ_BUFFER_BYTES: usize = 16 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn process_message(
     state: Arc<AppState>,
@@ -210,8 +211,8 @@ struct Upgrade {
 /// Answer plain HTTP requests until the client upgrades to a WebSocket on `/`.
 async fn handshake(
     state: &AppState,
-    reader: &mut OwnedReadHalf,
-    writer: &mut OwnedWriteHalf,
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
     connection: &mut relay::Connection,
     buffer: &mut [u8],
 ) -> Option<Upgrade> {
@@ -263,21 +264,28 @@ async fn handshake(
 }
 
 /// Serve one client socket: plain HTTP requests, or a Nostr WebSocket session on `/`.
-async fn handle_socket(stream: TcpStream, socket_addr: SocketAddr, state: Arc<AppState>) {
-    let _ = stream.set_nodelay(true);
-    let (mut reader, mut writer) = stream.into_split();
+async fn handle_socket(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin + Send + 'static,
+    socket_addr: SocketAddr,
+    state: Arc<AppState>,
+) {
     let mut connection = relay::Connection::default().with_any_path();
     let mut buffer = vec![0; READ_BUFFER_BYTES];
-    let Some(upgrade) = handshake(
+    let opening = handshake(
         &state,
         &mut reader,
         &mut writer,
         &mut connection,
         &mut buffer,
-    )
-    .await
-    else {
-        return;
+    );
+    let upgrade = match timeout(HANDSHAKE_TIMEOUT, opening).await {
+        Ok(Some(upgrade)) => upgrade,
+        Ok(None) => return,
+        Err(_) => {
+            tracing::debug!(%socket_addr, "HTTP handshake timed out");
+            return;
+        }
     };
 
     let forwarded_header = state
@@ -290,7 +298,7 @@ async fn handle_socket(stream: TcpStream, socket_addr: SocketAddr, state: Arc<Ap
     async move {
         let active_connections = state.active_connections.fetch_add(1, Ordering::SeqCst) + 1;
         tracing::info!(active_connections, "new websocket connection");
-        let (sender, _writer) = RelaySender::spawn(writer, upgrade.encoder);
+        let (sender, writer_task) = RelaySender::spawn(writer, upgrade.encoder);
         let pinger = spawn_pinger(state.clone(), sender.clone(), Span::current());
         let mut session = Session {
             state: state.clone(),
@@ -299,16 +307,23 @@ async fn handle_socket(stream: TcpStream, socket_addr: SocketAddr, state: Arc<Ap
             addr,
         };
 
-        let mut open = session.receive(&mut connection, &upgrade.rest).await;
-        while open {
-            open = match reader.read(&mut buffer).await {
-                Ok(0) => false,
-                Ok(n) => session.receive(&mut connection, &buffer[..n]).await,
-                Err(err) => {
-                    tracing::debug!(error = %err, "failed to read from client");
-                    false
-                }
-            };
+        let read_messages = async {
+            let mut open = session.receive(&mut connection, &upgrade.rest).await;
+            while open {
+                open = match reader.read(&mut buffer).await {
+                    Ok(0) => false,
+                    Ok(n) => session.receive(&mut connection, &buffer[..n]).await,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "failed to read from client");
+                        false
+                    }
+                };
+            }
+        };
+        // A failed writer must also wake a session waiting for client input.
+        tokio::select! {
+            _ = read_messages => {}
+            _ = writer_task => {}
         }
 
         let active_connections = state
@@ -765,7 +780,9 @@ async fn serve(listener: TcpListener, state: Arc<AppState>) -> anyhow::Result<()
     loop {
         match listener.accept().await {
             Ok((stream, socket_addr)) => {
-                tokio::spawn(handle_socket(stream, socket_addr, state.clone()));
+                let _ = stream.set_nodelay(true);
+                let (reader, writer) = stream.into_split();
+                tokio::spawn(handle_socket(reader, writer, socket_addr, state.clone()));
             }
             Err(err) => {
                 tracing::warn!(error = %err, "failed to accept connection");
@@ -901,6 +918,9 @@ mod tests {
 
     use super::*;
 
+    // Each test database maps 10 TiB of virtual address space for its visibility index.
+    static SERVER_TEST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
     fn find_available_port() -> std::io::Result<u16> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
@@ -932,6 +952,83 @@ mod tests {
             relay_banner: None,
             relay_terms_of_service: None,
         }
+    }
+
+    async fn test_socket() -> (
+        CommonArgs,
+        Arc<AppState>,
+        tokio::io::DuplexStream,
+        JoinHandle<()>,
+    ) {
+        let common = CommonArgs {
+            db_path: std::env::temp_dir()
+                .join(format!("searchnos-socket-{}", getrandom::u64().unwrap()))
+                .display()
+                .to_string(),
+            compact_workers: None,
+        };
+        let state = app(&common, &default_serve_args(0)).await.unwrap();
+        let (client, server) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(server);
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let task = tokio::spawn(handle_socket(reader, writer, addr, state.clone()));
+        (common, state, client, task)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_headers_do_not_extend_the_handshake_deadline() {
+        let _slot = SERVER_TEST_SLOTS.acquire().await.unwrap();
+        let (common, state, mut client, task) = test_socket().await;
+        client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(HANDSHAKE_TIMEOUT / 2).await;
+        client.write_all(b"Host: localhost\r\n").await.unwrap();
+        timeout(HANDSHAKE_TIMEOUT / 2 + Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+        assert_eq!(state.active_connections.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(common.db_path).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_writer_releases_connection_and_subscriptions() {
+        let _slot = SERVER_TEST_SLOTS.acquire().await.unwrap();
+        use nostrwire::client::{Connection, Received};
+
+        let (common, state, mut client, task) = test_socket().await;
+        let mut connection = Connection::new("ws://localhost/", [0; 32]).unwrap();
+        client.write_all(&connection.request()).await.unwrap();
+        let mut encoder = loop {
+            let mut buf = [0; 128];
+            let n = client.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            if let Some(Received::Opened { encoder, .. }) = connection.receive(&mut &buf[..n]) {
+                break encoder;
+            }
+        };
+        client
+            .write_all(&encoder.text(r#"["REQ","live",{"search":"test"}]"#))
+            .await
+            .unwrap();
+        // The Pong cannot fit into the 64-byte socket while the client stops reading.
+        client
+            .write_all(&encoder.ping(&[0; 100]).unwrap())
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(state.active_connections.load(Ordering::SeqCst), 1);
+        assert_eq!(state.writer.ephemeral_events.receiver_count(), 1);
+        let start = tokio::time::Instant::now();
+        timeout(Duration::from_secs(31), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(30));
+        assert_eq!(state.active_connections.load(Ordering::SeqCst), 0);
+        assert_eq!(state.writer.ephemeral_events.receiver_count(), 0);
+        std::fs::remove_dir_all(common.db_path).unwrap();
     }
 
     #[test]
@@ -1131,6 +1228,7 @@ mod tests {
 
     #[tokio::test]
     async fn smoke_test() {
+        let _slot = SERVER_TEST_SLOTS.acquire().await.unwrap();
         init_tracing();
 
         let port = match find_available_port() {
@@ -1181,6 +1279,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_check_endpoint_returns_ok() {
+        let _slot = SERVER_TEST_SLOTS.acquire().await.unwrap();
         init_tracing();
 
         let port = match find_available_port() {
@@ -1241,6 +1340,7 @@ mod tests {
 
     // Exercise the WebSocket parser and the subscription limit without a TCP listener.
     async fn check_subscription_replies(requests: &[(&str, &str, usize)]) {
+        let _slot = SERVER_TEST_SLOTS.acquire().await.unwrap();
         let common = CommonArgs {
             db_path: std::env::temp_dir()
                 .join(format!(
@@ -1360,6 +1460,7 @@ mod tests {
     }
 
     async fn check_event_submission(allow_client_events: bool) {
+        let _slot = SERVER_TEST_SLOTS.acquire().await.unwrap();
         let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -1583,6 +1684,7 @@ mod tests {
 
     #[tokio::test]
     async fn compressed_connection_serves_concurrent_subscriptions() {
+        let _slot = SERVER_TEST_SLOTS.acquire().await.unwrap();
         let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
