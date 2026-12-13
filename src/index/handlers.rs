@@ -7,6 +7,7 @@ use searchnos_db::SearchnosDB;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::db_adapter::insert_event_json;
+use crate::search::ephemeral::EphemeralEvent;
 
 const QUEUE_CAPACITY: usize = 1024;
 /// Events from several relays arrive more than once. Remember this many IDs.
@@ -18,7 +19,7 @@ pub(super) enum Source {
 }
 
 pub struct EventWriter {
-    pub ephemeral_events: broadcast::Sender<Arc<Event>>,
+    pub ephemeral_events: broadcast::Sender<Arc<EphemeralEvent>>,
     pub(super) sender: mpsc::Sender<(Source, Arc<Event>)>,
 }
 
@@ -32,7 +33,8 @@ impl EventWriter {
             .spawn(move || {
                 ingest(receiver, |event| {
                     if KindClass::of(event.kind) == KindClass::Ephemeral {
-                        let _ = broadcasts.send(event);
+                        let _ = broadcasts
+                            .send(Arc::new(EphemeralEvent::new(Arc::unwrap_or_clone(event))));
                         Ok(())
                     } else {
                         insert_event_json(&db, &event.to_json())
@@ -48,7 +50,9 @@ impl EventWriter {
     /// Ephemeral client events can be delivered without waiting for disk writes.
     pub async fn submit(&self, event: Event) -> anyhow::Result<()> {
         if KindClass::of(event.kind) == KindClass::Ephemeral {
-            let _ = self.ephemeral_events.send(Arc::new(event));
+            let _ = self
+                .ephemeral_events
+                .send(Arc::new(EphemeralEvent::new(event)));
             return Ok(());
         }
         let (reply, result) = oneshot::channel();

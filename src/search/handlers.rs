@@ -1,7 +1,8 @@
+use super::ephemeral::EphemeralFilter;
 use crate::app_state::AppState;
 use crate::client_addr::ClientAddr;
 use crate::relay_sender::RelaySender;
-use nostrwire::{Event, Filter, Filters, KindClass, SubscriptionId};
+use nostrwire::{Filter, Filters, KindClass, SubscriptionId};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -9,7 +10,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tracing::Instrument;
-use unicode_normalization::UnicodeNormalization;
 
 pub const DEFAULT_SEARCH_LIMIT: u64 = 100;
 pub const MAX_SEARCH_LIMIT: u64 = 1000;
@@ -99,14 +99,9 @@ async fn run_subscription(
     subscription_id: &SubscriptionId,
     filters: &Filters,
 ) -> anyhow::Result<Option<String>> {
-    let include_ephemeral = filters.iter().any(|filter| {
-        filter.kinds.as_ref().is_none_or(|kinds| {
-            kinds
-                .iter()
-                .any(|&kind| KindClass::of(kind) == KindClass::Ephemeral)
-        })
-    });
-    let mut ephemeral_events = include_ephemeral.then(|| state.writer.ephemeral_events.subscribe());
+    let ephemeral_filters: Vec<_> = filters.iter().filter_map(EphemeralFilter::new).collect();
+    let mut ephemeral_events =
+        (!ephemeral_filters.is_empty()).then(|| state.writer.ephemeral_events.subscribe());
     let started_at = Instant::now();
     let filters_json = filters.to_json();
     let mut subscription = match state.db.subscribe(&filters_json) {
@@ -157,8 +152,8 @@ async fn run_subscription(
                 }
             }, if snapshot_complete => {
                 match result {
-                    Ok(event) if matches_ephemeral_event(filters, &event) => {
-                        send_event_json(sender, subscription_id, event.to_json()).await?;
+                    Ok(ephemeral) if ephemeral.matches(&ephemeral_filters) => {
+                        send_event_json(sender, subscription_id, ephemeral.event.to_json()).await?;
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -179,27 +174,6 @@ fn is_ephemeral_event_json(event_json: &str) -> bool {
 
     serde_json::from_str::<EventKind>(event_json)
         .is_ok_and(|event| KindClass::of(event.kind) == KindClass::Ephemeral)
-}
-
-fn normalize_search_text(text: &str) -> String {
-    text.nfkc()
-        .flat_map(char::to_lowercase)
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn matches_ephemeral_event(filters: &Filters, event: &Event) -> bool {
-    let content = normalize_search_text(&event.content);
-    filters.iter().any(|filter| {
-        filter.matches(event)
-            && filter.search.as_ref().is_some_and(|query| {
-                normalize_search_text(query)
-                    .split_whitespace()
-                    .all(|term| content.contains(term))
-            })
-    })
 }
 
 async fn send_event_json(
