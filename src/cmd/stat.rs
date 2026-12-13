@@ -1,4 +1,4 @@
-use crate::CommonArgs;
+use crate::cli::CommonArgs;
 
 pub async fn run(common: CommonArgs) -> anyhow::Result<()> {
     let db = common.open_db()?;

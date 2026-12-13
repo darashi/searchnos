@@ -1,4 +1,4 @@
-use crate::CommonArgs;
+use crate::cli::CommonArgs;
 use crate::progress::format_bytes;
 use searchnos_db::SearchnosDB;
 

@@ -1,4 +1,4 @@
-use crate::CommonArgs;
+use crate::cli::CommonArgs;
 use std::io::Write;
 
 pub async fn run(common: CommonArgs) -> anyhow::Result<()> {

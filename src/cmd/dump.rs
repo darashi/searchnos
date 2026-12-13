@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
-use crate::CommonArgs;
+use crate::cli::CommonArgs;
 use crate::progress::{Progress, Unit, format_bytes};
 
 /// Dump stored ndb notes to a length-prefixed binary stream.

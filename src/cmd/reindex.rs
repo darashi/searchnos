@@ -1,6 +1,6 @@
 use searchnos_db::ReindexProgressPhase;
 
-use crate::CommonArgs;
+use crate::cli::CommonArgs;
 use crate::progress::{Progress, Unit};
 
 /// Rebuild partition search and visibility sidecars.

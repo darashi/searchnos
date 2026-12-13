@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, ensure};
 
+use crate::cli::CommonArgs;
+use crate::cmd::compact::compact_and_print;
 use crate::progress::{Progress, Unit, format_bytes};
-use crate::{CommonArgs, cmd::compact::compact_and_print};
 
 /// Load stored ndb notes from length-prefixed binary streams.
 pub async fn run(common: CommonArgs, input_paths: Vec<PathBuf>) -> anyhow::Result<()> {
