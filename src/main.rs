@@ -247,7 +247,7 @@ async fn handshake(
                     path,
                     default_response,
                 } => (
-                    http_response(state, &method, &headers, &path, default_response),
+                    http_response(state, &method, &headers, &path, default_response).await,
                     true,
                 ),
                 Received::Write(bytes) => (bytes, false),
@@ -330,7 +330,7 @@ async fn handle_socket(stream: TcpStream, socket_addr: SocketAddr, state: Arc<Ap
 const NOT_FOUND: &[u8] =
     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
-fn http_response(
+async fn http_response(
     state: &AppState,
     method: &str,
     headers: &[(String, String)],
@@ -340,7 +340,7 @@ fn http_response(
     match route_path(path) {
         "/healthz" if matches!(method, "GET" | "HEAD") => {
             tracing::debug!("health check");
-            let (status, body) = health_check(state);
+            let (status, body) = health_check(state).await;
             text_response(method, status, &body)
         }
         "/" if is_information_request(method, headers) => {
@@ -395,9 +395,13 @@ fn health_check_response(
     }
 }
 
-fn health_check(state: &AppState) -> (u16, String) {
+async fn health_check(state: &AppState) -> (u16, String) {
+    let db = state.db.clone();
     let now = current_unix_timestamp();
-    match latest_event_created_at(&state.db, now) {
+    let latest = tokio::task::spawn_blocking(move || latest_event_created_at(&db, now))
+        .await
+        .unwrap_or_else(|err| Err(err.into()));
+    match latest {
         Ok(latest_event_created_at) => {
             health_check_response(latest_event_created_at, now, state.health_max_event_age)
         }
@@ -419,11 +423,12 @@ fn latest_event_created_at(db: &SearchnosDB, now: u64) -> anyhow::Result<Option<
         return Ok(None);
     };
 
-    let created_at = serde_json::from_str::<serde_json::Value>(&event_json)
-        .map_err(|err| anyhow::anyhow!("failed to parse latest event JSON: {err}"))?
-        .get("created_at")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| anyhow::anyhow!("latest event JSON is missing created_at"))?;
+    #[derive(serde::Deserialize)]
+    struct Timestamp {
+        created_at: u64,
+    }
+    let Timestamp { created_at } =
+        serde_json::from_str(&event_json).context("failed to parse latest event JSON")?;
 
     Ok(Some(created_at))
 }
@@ -1222,6 +1227,14 @@ mod tests {
 
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         assert!(response.contains("OK latest_event_age_seconds="));
+
+        let head =
+            tokio::task::spawn_blocking(move || read_http_response(port, "HEAD", "/healthz", &[]))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK"));
+        assert!(head.ends_with("\r\n\r\n"));
 
         join_handle.abort();
     }
