@@ -11,7 +11,7 @@ use searchnos::db_adapter::{
     insert_event_json, open_db_with_compact_workers, open_db_with_snapshot_workers,
 };
 use searchnos::index::fetcher::spawn_fetcher;
-use searchnos::index::handlers::handle_update;
+use searchnos::index::handlers::EventWriter;
 use searchnos::maintenance::{negentropy_relays, spawn_negentropy_reconciler};
 use searchnos::relay_sender::RelaySender;
 use searchnos::search::handlers::{
@@ -53,29 +53,28 @@ async fn process_message(
             Ok(())
         }
         ClientMessage::Event(event) => {
+            let id = event.id;
             if !state.allow_client_events {
                 tracing::debug!(
-                    id = %nostrwire::hex::encode(&event.id),
+                    id = %nostrwire::hex::encode(&id),
                     kind = event.kind,
                     pubkey = %nostrwire::hex::encode(&event.pubkey),
                     remote_ip = %addr.socket_addr().ip(),
                     remote_port = addr.socket_addr().port(),
                     "rejected EVENT message"
                 );
-                sender.ok(&event, false, "blocked: writes disabled").await?;
+                sender.ok(id, false, "blocked: writes disabled").await?;
             } else if let Err(err) = event.verify() {
-                sender.ok(&event, false, &format!("invalid: {err}")).await?;
-            } else if let Err(err) = handle_update(state, &event).await {
+                sender.ok(id, false, &format!("invalid: {err}")).await?;
+            } else if let Err(err) = state.writer.submit(event).await {
                 tracing::warn!(
-                    id = %nostrwire::hex::encode(&event.id),
+                    id = %nostrwire::hex::encode(&id),
                     error = %err,
                     "failed to store client event"
                 );
-                sender
-                    .ok(&event, false, "error: failed to store event")
-                    .await?;
+                sender.ok(id, false, "error: failed to store event").await?;
             } else {
-                sender.ok(&event, true, "").await?;
+                sender.ok(id, true, "").await?;
             }
             Ok(())
         }
@@ -690,9 +689,10 @@ async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Arc<AppSta
     )?);
     spawn_background_reindex(db.clone());
 
+    let writer = EventWriter::spawn(db.clone())?;
     let app_state = Arc::new(AppState {
         db,
-        ephemeral_events: tokio::sync::broadcast::channel(1024).0,
+        writer,
         allow_client_events: args.allow_client_events,
         relay_info: args.relay_information(&version),
         max_subscriptions: args.max_subscriptions,
@@ -718,7 +718,7 @@ async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Arc<AppSta
 
     if !src_relays.is_empty() {
         tracing::info!(relays = ?src_relays, kinds = ?fetch_kinds, "configured source fetching");
-        let _fetch_handle = spawn_fetcher(app_state.clone(), src_relays, fetch_kinds.clone());
+        spawn_fetcher(&app_state.writer, src_relays, fetch_kinds.clone());
     }
 
     if !negentropy_relays.is_empty() {
@@ -1286,7 +1286,7 @@ mod tests {
             let request: serde_json::Value = serde_json::from_str(request).unwrap();
             assert_eq!(reply[1], request[1]);
             assert_eq!(
-                session.state.ephemeral_events.receiver_count(),
+                session.state.writer.ephemeral_events.receiver_count(),
                 receivers,
                 "{request}"
             );

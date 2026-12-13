@@ -106,7 +106,7 @@ async fn run_subscription(
                 .any(|&kind| KindClass::of(kind) == KindClass::Ephemeral)
         })
     });
-    let mut ephemeral_events = include_ephemeral.then(|| state.ephemeral_events.subscribe());
+    let mut ephemeral_events = include_ephemeral.then(|| state.writer.ephemeral_events.subscribe());
     let started_at = Instant::now();
     let filters_json = filters.to_json();
     let mut subscription = match state.db.subscribe(&filters_json) {

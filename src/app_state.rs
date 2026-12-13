@@ -3,13 +3,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use nostrwire::{Event, RelayInformation};
+use nostrwire::RelayInformation;
 use searchnos_db::SearchnosDB;
-use tokio::sync::broadcast;
+
+use crate::index::handlers::EventWriter;
 
 pub struct AppState {
     pub db: Arc<SearchnosDB>,
-    pub ephemeral_events: broadcast::Sender<Arc<Event>>,
+    pub writer: EventWriter,
     pub allow_client_events: bool,
     pub relay_info: RelayInformation,
     pub max_subscriptions: usize,

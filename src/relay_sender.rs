@@ -1,5 +1,5 @@
 use nostrwire::relay::Encoder;
-use nostrwire::{Event, RelayMessage, SubscriptionId};
+use nostrwire::{RelayMessage, SubscriptionId};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -111,8 +111,8 @@ impl RelaySender {
             .await
     }
 
-    pub async fn ok(&self, event: &Event, status: bool, message: &str) -> anyhow::Result<()> {
-        self.relay_message(RelayMessage::ok(event.id, status, message))
+    pub async fn ok(&self, id: [u8; 32], status: bool, message: &str) -> anyhow::Result<()> {
+        self.relay_message(RelayMessage::ok(id, status, message))
             .await
     }
 }
