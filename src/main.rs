@@ -829,20 +829,28 @@ fn import_blocking(common: CommonArgs, args: ImportArgs) -> Result<ImportSummary
         Some(fetch_kinds.into_iter().collect())
     };
 
-    let total = count_non_empty_lines(&args.import_path)?;
-    let mut progress = Progress::new(Unit::Events);
-
-    let db = common.open_db()?;
-
     let file = File::open(&args.import_path)
         .with_context(|| format!("failed to open {}", args.import_path))?;
-    let reader = BufReader::new(file);
+    let total_bytes = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    let db = common.open_db()?;
+    let mut progress = Progress::new(Unit::Bytes);
 
     let mut inserted = 0usize;
     let mut skipped_kind = 0usize;
-
-    for (idx, line) in reader.lines().enumerate() {
-        let raw_line = line.with_context(|| format!("failed to read line {}", idx + 1))?;
+    let mut bytes_read = 0u64;
+    let mut line = String::new();
+    for line_number in 1usize.. {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .with_context(|| format!("failed to read line {line_number}"))?;
+        if n == 0 {
+            break;
+        }
+        bytes_read += n as u64;
+        progress.update(bytes_read, Some(total_bytes));
+        let raw_line = line.trim_end_matches(['\r', '\n']);
         if raw_line.trim().is_empty() {
             continue;
         }
@@ -851,8 +859,8 @@ fn import_blocking(common: CommonArgs, args: ImportArgs) -> Result<ImportSummary
         struct EventKind {
             kind: u16,
         }
-        let event: EventKind = serde_json::from_str(&raw_line)
-            .with_context(|| format!("failed to parse event at line {}", idx + 1))?;
+        let event: EventKind = serde_json::from_str(raw_line)
+            .with_context(|| format!("failed to parse event at line {line_number}"))?;
         if KindClass::of(event.kind) == KindClass::Ephemeral
             || allowed_kinds
                 .as_ref()
@@ -860,14 +868,13 @@ fn import_blocking(common: CommonArgs, args: ImportArgs) -> Result<ImportSummary
         {
             skipped_kind += 1;
         } else {
-            insert_event_json(&db, &raw_line)
-                .with_context(|| format!("failed to import event at line {}", idx + 1))?;
+            insert_event_json(&db, raw_line)
+                .with_context(|| format!("failed to import event at line {line_number}"))?;
             inserted += 1;
         }
-        progress.update((inserted + skipped_kind) as u64, Some(total as u64));
     }
 
-    if total > 0 {
+    if inserted + skipped_kind > 0 {
         progress.finish(format_args!(
             "Imported {inserted} events (skipped {skipped_kind}) into {}",
             common.db_path
@@ -878,19 +885,6 @@ fn import_blocking(common: CommonArgs, args: ImportArgs) -> Result<ImportSummary
         inserted,
         skipped_kind,
     })
-}
-
-fn count_non_empty_lines(path: &str) -> Result<usize, anyhow::Error> {
-    let file = File::open(path).with_context(|| format!("failed to open {path}"))?;
-    let reader = BufReader::new(file);
-    let mut count = 0usize;
-    for line in reader.lines() {
-        let line = line?;
-        if !line.trim().is_empty() {
-            count += 1;
-        }
-    }
-    Ok(count)
 }
 
 #[cfg(test)]
@@ -1667,7 +1661,7 @@ mod tests {
         let import_path = temp_dir.join("events.jsonl");
 
         let keys = nostr_sdk::prelude::Keys::generate();
-        let allowed_event = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "hello")
+        let allowed_event = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "こんにちは")
             .finalize(&keys)
             .unwrap();
         let skipped_event = nostr_sdk::prelude::EventBuilder::new(Kind::Metadata, "{}")
@@ -1675,8 +1669,13 @@ mod tests {
             .unwrap();
 
         let mut file = File::create(&import_path).unwrap();
-        writeln!(file, "{}", allowed_event.as_json()).unwrap();
-        writeln!(file, "{}", skipped_event.as_json()).unwrap();
+        write!(
+            file,
+            " \n{}\r\n\n{}",
+            skipped_event.as_json(),
+            allowed_event.as_json()
+        )
+        .unwrap();
 
         let summary = import_blocking(
             CommonArgs {
@@ -1694,5 +1693,27 @@ mod tests {
         assert_eq!(summary.skipped_kind, 1);
 
         fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn import_reports_physical_line_after_blank_lines() {
+        let dir =
+            std::env::temp_dir().join(format!("searchnos-lines-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("events.jsonl");
+        std::fs::write(&file, "\r\n{\"kind\":20000}\n  \ninvalid").unwrap();
+        let err = import_blocking(
+            CommonArgs {
+                db_path: dir.join("db").display().to_string(),
+                compact_workers: None,
+            },
+            ImportArgs {
+                import_path: file.display().to_string(),
+                fetch_kinds: vec![],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "failed to parse event at line 4");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
