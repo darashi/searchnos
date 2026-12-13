@@ -9,15 +9,22 @@ This is a relay server that provides a Nostr full-text search capability backed 
 
 ## Usage
 
-Start server (Docker):
-
-    cp .env.example .env
-    # Edit .env to configure relays to connect to
-    docker compose up
-
-Run without Docker:
+Run with Cargo:
 
     cargo run -- --db-path ./data serve
+
+Run with Docker:
+
+    cp .env.example .env
+    # Set SRC_RELAYS in .env to start fetching events.
+    docker build -f docker/Dockerfile -t searchnos .
+    docker run --rm -p 3000:3000 --env-file .env \
+        -v searchnos-db-data:/data --log-driver local searchnos
+
+Docker keeps the database in the named volume `searchnos-db-data`. To reuse
+an existing database, stop the previous relay and substitute its exact volume
+name from `docker volume ls` in the `-v` argument. The name may include a
+project prefix.
 
 Import events from JSONL:
 
@@ -65,7 +72,8 @@ is older than `HEALTH_MAX_EVENT_AGE_SECONDS` (default: `300`).
 
 ## Configuration
 
-See `compose.yaml` and `.env.example` for the configuration.
+See `.env.example` for sample settings. Docker reads `.env` through
+`--env-file`. When running with Cargo, export the variables in your shell.
 
 `SRC_RELAYS` and `FETCH_KINDS` can be a comma-separated list.
 
@@ -105,8 +113,8 @@ URL, version, and the limits it enforces. Under `limitation`,
 (default 20 per connection). Each search filter defaults to 100 results
 (`default_limit`) and is capped at 1000 (`max_limit`).
 
-Restart the relay after changing its settings. With Docker Compose, edit
-`.env` and run `docker compose up -d` to apply the changes. To inspect the
+Restart the relay after changing its settings. With Docker, stop the
+container and repeat the `docker run` command to reload `.env`. To inspect the
 published document, run
 
     curl -H 'Accept: application/nostr+json' http://localhost:3000/
@@ -115,7 +123,7 @@ published document, run
 
 The default log level is `info`. Use `RUST_LOG=searchnos=debug,searchnos_db=debug` for per-message diagnostics during troubleshooting, then restore `info` for normal operation.
 
-Docker Compose limits container logs to three 10 MB files. For systemd deployments, also configure size-based rotation for any syslog files that receive service output, and run rotation frequently enough for the expected traffic. Journald retention limits do not limit a separate `/var/log/syslog` copy.
+The Docker example uses the `local` logging driver with automatic rotation. For systemd deployments, also configure size-based rotation for any syslog files that receive service output, and run rotation frequently enough for the expected traffic. Journald retention limits do not limit a separate `/var/log/syslog` copy.
 
 ## Static build
 
