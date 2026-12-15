@@ -1098,7 +1098,7 @@ dependencies = [
 [[package]]
 name = "nostrwire"
 version = "0.1.0"
-source = "git+https://github.com/darashi/nostrwire#7b4e88ff9945791051801d1dd41d55031018c78f"
+source = "git+https://github.com/darashi/nostrwire#73d1e5ca50ad4d2a6a47db342b14fb6f92e04951"
 
 [[package]]
 name = "nu-ansi-term"

@@ -160,9 +160,18 @@ impl Session {
                         Err(err) => report_error(&self.sender, err).await,
                     }
                 }
-                Received::Invalid { reply, error, .. } => {
+                Received::Invalid {
+                    command,
+                    reply,
+                    error,
+                    ..
+                } => {
                     tracing::debug!(%error, "received invalid message");
-                    if let nostrwire::RelayMessage::Closed { subscription, .. } = &reply {
+                    // A rejected REQ replaces the subscription with its ID;
+                    // a rejected COUNT leaves it running.
+                    if let nostrwire::RelayMessage::Closed { subscription, .. } = &reply
+                        && command.as_deref() == Some("REQ")
+                    {
                         self.subscriptions.stop(subscription).await;
                     }
                     self.sender.relay_message(reply).await

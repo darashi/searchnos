@@ -133,8 +133,22 @@ async fn rejected_replacement_stops_the_previous_subscription() {
         r#"["REQ","a",{}]"#,
         r#"["REQ","a",{"search":"x"},{"search":"y"},{"search":"z"}]"#,
         r#"["REQ","a",{"kinds":"invalid"}]"#,
+        r#"["REQ","a",{"search":"x","search":"y"}]"#,
     ] {
         check_subscription_replies(&[subscribe, (rejected, "CLOSED", 0), next]).await;
+    }
+}
+
+#[tokio::test]
+async fn rejected_count_keeps_the_subscription_with_its_id() {
+    let subscribe = (r#"["REQ","a",{"search":"hello","limit":0}]"#, "EOSE", 1);
+    // The subscription limit is 1, so b is refused while a still runs.
+    let next = (r#"["REQ","b",{"search":"other"}]"#, "CLOSED", 1);
+    for rejected in [
+        r#"["COUNT","a",{"kinds":"invalid"}]"#,
+        r#"["COUNT","a",{"search":"x","search":"y"}]"#,
+    ] {
+        check_subscription_replies(&[subscribe, (rejected, "CLOSED", 1), next]).await;
     }
 }
 
