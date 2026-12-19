@@ -4,7 +4,7 @@ This is a relay server that provides a Nostr full-text search capability backed 
 
 ## Current Limitations
 
-* No spam filtering. 🙁
+* The optional social graph filter limits authors. It does not inspect content.
 * No indexing configurations. Full-text search with normalization.
 
 ## Usage
@@ -69,6 +69,29 @@ Health check:
 This endpoint checks the age of the newest event stored in the database and
 returns `503 Service Unavailable` when no events are stored or the newest event
 is older than `HEALTH_MAX_EVENT_AGE_SECONDS` (default: `300`).
+
+## Limit new events to a social graph
+
+To index events from a chosen account and its network, supply a local
+[nostr-social-graph](https://github.com/mmalmi/nostr-social-graph) binary
+snapshot from a source you trust and a root public key (hex or npub).
+
+```sh
+cargo run -- --db-path ./data serve --social-graph ./socialGraph.bin --graph-root "$ROOT_PUBKEY"
+```
+
+The equivalent environment variables are `SEARCHNOS_SOCIAL_GRAPH` and
+`SEARCHNOS_GRAPH_ROOT`. Set both or neither. Without them the relay accepts
+the same authors as before.
+
+At startup the relay keeps the root and accounts reachable within two hops
+under the graph's mute and propagation rules. A missing or invalid file or a
+root with no eligible follows stops startup. Restart to pick up a new snapshot.
+
+The same set filters live source events, negentropy backfill and client writes
+when enabled. Kind 5 deletions still pass through normal validation so authors
+can remove older posts. Existing data and offline import and load commands are
+unchanged. Backfill may fetch rejected events again on a later reconciliation.
 
 ## Connection timeouts
 

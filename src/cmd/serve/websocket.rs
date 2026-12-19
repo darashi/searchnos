@@ -232,6 +232,10 @@ impl Session {
                     self.sender
                         .ok(id, false, &format!("invalid: {err}"))
                         .await?;
+                } else if !self.state.authors.allows(&event) {
+                    self.sender
+                        .ok(id, false, "blocked: outside the relay's social graph")
+                        .await?;
                 } else if let Err(err) = self.state.writer.submit(event).await {
                     tracing::warn!(
                         id = %nostrwire::hex::encode(&id),

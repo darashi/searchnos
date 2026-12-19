@@ -27,6 +27,8 @@ pub(super) fn default_serve_args(port: u16) -> ServeArgs {
     ServeArgs {
         port,
         allow_client_events: false,
+        social_graph: None,
+        graph_root: None,
         src_relays: Vec::new(),
         fetch_kinds: Vec::new(),
         negentropy_relays: Vec::new(),
@@ -58,6 +60,12 @@ struct TestServer {
 
 impl TestServer {
     async fn start(common: CommonArgs, allow_client_events: bool) -> Option<Self> {
+        let mut args = default_serve_args(0);
+        args.allow_client_events = allow_client_events;
+        Self::start_with_args(common, args).await
+    }
+
+    async fn start_with_args(common: CommonArgs, mut args: ServeArgs) -> Option<Self> {
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -67,8 +75,7 @@ impl TestServer {
             Err(err) => panic!("failed to bind test listener: {err}"),
         };
         let addr = listener.local_addr().unwrap();
-        let mut args = default_serve_args(addr.port());
-        args.allow_client_events = allow_client_events;
+        args.port = addr.port();
         let state = app(&common, &args).await.unwrap();
         let task = tokio::spawn(serve(listener, state));
         Some(Self { addr, common, task })
