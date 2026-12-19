@@ -8,6 +8,7 @@ use searchnos_db::SearchnosDB;
 use tokio::time::{Interval, MissedTickBehavior};
 use tracing::{info, warn};
 
+use crate::index::authors::AuthorFilter;
 use crate::negentropy_sync;
 
 /// Runs negentropy reconcile on SIGUSR2 and, when `interval` is set, periodically.
@@ -19,6 +20,7 @@ pub fn spawn_negentropy_reconciler(
     days: u64,
     interval: Option<Duration>,
     kinds: Vec<u16>,
+    authors: AuthorFilter,
 ) {
     tokio::spawn(async move {
         let mut usr2 = Usr2::new();
@@ -52,6 +54,7 @@ pub fn spawn_negentropy_reconciler(
             let db = db.clone();
             let relays = relays.clone();
             let kinds = kinds.clone();
+            let authors = authors.clone();
             let running = running.clone();
             thread::Builder::new()
                 .name("searchnos-negentropy".to_owned())
@@ -64,9 +67,9 @@ pub fn spawn_negentropy_reconciler(
                         kinds = ?kinds,
                         "starting negentropy reconcile"
                     );
-                    if let Err(err) =
-                        negentropy_sync::reconcile_unix_days(db, &relays, &unix_days, &kinds)
-                    {
+                    if let Err(err) = negentropy_sync::reconcile_unix_days(
+                        db, &relays, &unix_days, &kinds, &authors,
+                    ) {
                         warn!(%err, "negentropy reconcile failed");
                     }
                     info!(

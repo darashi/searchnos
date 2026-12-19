@@ -12,6 +12,7 @@ use nostrwire::{
 use searchnos_db::{InsertOptions, SearchnosDB, SearchnosDBError};
 use tracing::{info, warn};
 
+use crate::index::authors::AuthorFilter;
 use crate::relay_client::{ConnectionLost, RelayClient};
 
 const NEGENTROPY_FRAME_SIZE_LIMIT: u64 = 60_000;
@@ -34,22 +35,29 @@ pub fn reconcile_unix_days(
     relays: &[String],
     unix_days: &[u64],
     kinds: &[u16],
+    authors: &AuthorFilter,
 ) -> Result<(), Box<dyn Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
         for relay in relays {
-            reconcile_relay(db.clone(), relay, unix_days, kinds).await;
+            reconcile_relay(db.clone(), relay, unix_days, kinds, authors).await;
         }
     });
     Ok(())
 }
 
-async fn reconcile_relay(db: Arc<SearchnosDB>, relay: &str, unix_days: &[u64], kinds: &[u16]) {
+async fn reconcile_relay(
+    db: Arc<SearchnosDB>,
+    relay: &str,
+    unix_days: &[u64],
+    kinds: &[u16],
+    authors: &AuthorFilter,
+) {
     let mut connection = RelayConnection::new(relay);
     for unix_day in unix_days {
-        match reconcile_unix_day(db.clone(), &mut connection, *unix_day, kinds).await {
+        match reconcile_unix_day(db.clone(), &mut connection, *unix_day, kinds, authors).await {
             Ok(stats) => {
                 info!(
                     %relay,
@@ -59,6 +67,7 @@ async fn reconcile_relay(db: Arc<SearchnosDB>, relay: &str, unix_days: &[u64], k
                     missing = stats.missing,
                     stored = stats.stored,
                     invalid = stats.invalid,
+                    filtered = stats.filtered,
                     "reconciled day with negentropy"
                 );
             }
@@ -109,6 +118,7 @@ struct ReconcileStats {
     missing: usize,
     stored: usize,
     invalid: usize,
+    filtered: usize,
 }
 
 async fn reconcile_unix_day(
@@ -116,9 +126,10 @@ async fn reconcile_unix_day(
     connection: &mut RelayConnection<'_>,
     unix_day: u64,
     kinds: &[u16],
+    authors: &AuthorFilter,
 ) -> Result<ReconcileStats, Box<dyn Error>> {
     loop {
-        match reconcile_unix_day_once(db.clone(), connection, unix_day, kinds).await {
+        match reconcile_unix_day_once(db.clone(), connection, unix_day, kinds, authors).await {
             Ok(stats) => return Ok(stats),
             Err(err) if is_connection_lost(err.as_ref()) => {
                 warn!(
@@ -139,6 +150,7 @@ async fn reconcile_unix_day_once(
     connection: &mut RelayConnection<'_>,
     unix_day: u64,
     kinds: &[u16],
+    authors: &AuthorFilter,
 ) -> Result<ReconcileStats, Box<dyn Error>> {
     let relay = connection.relay;
     let since = unix_day
@@ -192,7 +204,7 @@ async fn reconcile_unix_day_once(
     for (batch_index, chunk) in need_ids.chunks(FETCH_BATCH_SIZE).enumerate() {
         let events = fetch_events_by_ids(connection.socket().await?, chunk).await?;
         let fetched = events.len();
-        store_fetched_events(&db, events, &filter, &mut seen_ids, &mut stats)?;
+        store_fetched_events(&db, events, &filter, authors, &mut seen_ids, &mut stats)?;
         let is_last_batch = batch_index + 1 == total_batches;
         if is_last_batch || last_progress_log.elapsed() >= FETCH_PROGRESS_INTERVAL {
             info!(
@@ -217,12 +229,17 @@ fn store_fetched_events(
     db: &SearchnosDB,
     events: Vec<Arc<Event>>,
     filter: &Filter,
+    authors: &AuthorFilter,
     seen_ids: &mut HashSet<[u8; 32]>,
     stats: &mut ReconcileStats,
 ) -> Result<(), Box<dyn Error>> {
     for event in events {
         if KindClass::of(event.kind) == KindClass::Ephemeral || !filter.matches(&event) {
             stats.invalid += 1;
+            continue;
+        }
+        if !authors.allows(&event) {
+            stats.filtered += 1;
             continue;
         }
         if seen_ids.contains(&event.id) {
@@ -457,6 +474,33 @@ mod tests {
     }
 
     #[test]
+    fn backfill_does_not_index_filtered_authors() {
+        let path =
+            std::env::temp_dir().join(format!("searchnos-sync-{}", getrandom::u64().unwrap()));
+        let db = crate::db_adapter::open_db(path.to_str().unwrap()).unwrap();
+        let inside = crate::test_event(1, "inside");
+        let outside = crate::test_event(1, "outside");
+        let filter = crate::index::authors::filter_for(inside.pubkey);
+        let mut stats = ReconcileStats::default();
+        let mut seen = HashSet::new();
+        store_fetched_events(
+            &db,
+            vec![Arc::new(outside), Arc::new(inside.clone())],
+            &Filter::default(),
+            &filter,
+            &mut seen,
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(stats.filtered, 1);
+        assert_eq!(stats.invalid, 0);
+        assert_eq!(seen, HashSet::from([inside.id]));
+        assert_eq!(db.database_stats().unwrap().events, 1);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn invalid_signature_does_not_block_valid_events_in_the_same_batch() {
         let path =
             std::env::temp_dir().join(format!("searchnos-sync-{}", getrandom::u64().unwrap()));
@@ -482,6 +526,7 @@ mod tests {
             &db,
             events,
             &event_filter(range, &[1]),
+            &AuthorFilter::default(),
             &mut seen,
             &mut stats,
         )

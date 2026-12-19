@@ -25,6 +25,7 @@ negentropy = "0.5.0"
 tokio-rustls = "0.26.6"
 webpki-roots = "1.0.12"
 bech32 = "0.12.0"
+nostr-social-graph = "0.2.9"
 
 [dev-dependencies]
 nostr-sdk = "0.45.6"

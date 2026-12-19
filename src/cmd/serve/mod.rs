@@ -9,9 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use anyhow::Context;
 use searchnos::app_state::AppState;
 use searchnos::config::{DEFAULT_FETCH_KINDS, parse_fetch_kinds, parse_src_relays};
 use searchnos::db_adapter::open_db_with_snapshot_workers;
+use searchnos::index::authors::AuthorFilter;
 use searchnos::index::fetcher::spawn_fetcher;
 use searchnos::index::handlers::EventWriter;
 use searchnos::maintenance::{negentropy_relays, spawn_negentropy_reconciler};
@@ -37,6 +39,15 @@ async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Arc<AppSta
     );
     tracing::info!("{} {}", env!("CARGO_PKG_NAME"), version);
 
+    let authors = match (&args.social_graph, args.graph_root) {
+        (None, None) => AuthorFilter::default(),
+        (Some(path), Some(root)) => {
+            let bytes =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            AuthorFilter::from_snapshot(root.into_bytes(), &bytes)?
+        }
+        _ => anyhow::bail!("--social-graph and --graph-root must be used together"),
+    };
     let src_relays = parse_src_relays(&args.src_relays)?;
     let negentropy_relays = negentropy_relays(args.negentropy_relays.clone());
     let mut fetch_kinds = parse_fetch_kinds(&args.fetch_kinds)?;
@@ -64,6 +75,7 @@ async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Arc<AppSta
     let app_state = Arc::new(AppState {
         db,
         writer,
+        authors: authors.clone(),
         allow_client_events: args.allow_client_events,
         relay_info: args.relay_information(&version),
         max_subscriptions: args.max_subscriptions,
@@ -89,7 +101,12 @@ async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Arc<AppSta
 
     if !src_relays.is_empty() {
         tracing::info!(relays = ?src_relays, kinds = ?fetch_kinds, "configured source fetching");
-        spawn_fetcher(&app_state.writer, src_relays, fetch_kinds.clone());
+        spawn_fetcher(
+            &app_state.writer,
+            src_relays,
+            fetch_kinds.clone(),
+            authors.clone(),
+        );
     }
 
     if !negentropy_relays.is_empty() {
@@ -108,6 +125,7 @@ async fn app(common: &CommonArgs, args: &ServeArgs) -> anyhow::Result<Arc<AppSta
         args.negentropy_interval_seconds
             .map(|seconds| Duration::from_secs(seconds.get())),
         fetch_kinds,
+        authors,
     );
 
     Ok(app_state)

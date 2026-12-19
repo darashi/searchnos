@@ -6,11 +6,13 @@ use std::time::Duration;
 use nostrwire::RelayInformation;
 use searchnos_db::SearchnosDB;
 
+use crate::index::authors::AuthorFilter;
 use crate::index::handlers::EventWriter;
 
 pub struct AppState {
     pub db: Arc<SearchnosDB>,
     pub writer: EventWriter,
+    pub authors: AuthorFilter,
     pub allow_client_events: bool,
     pub relay_info: RelayInformation,
     pub max_subscriptions: usize,

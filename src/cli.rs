@@ -72,6 +72,14 @@ pub struct ServeArgs {
     #[arg(long, env = "SEARCHNOS_ALLOW_CLIENT_EVENTS")]
     pub allow_client_events: bool,
 
+    /// Local nostr-social-graph binary snapshot for a two-hop author filter
+    #[arg(long, env = "SEARCHNOS_SOCIAL_GRAPH", requires = "graph_root")]
+    pub social_graph: Option<PathBuf>,
+
+    /// Root of the social graph (hex or npub)
+    #[arg(long, env = "SEARCHNOS_GRAPH_ROOT", requires = "social_graph")]
+    pub graph_root: Option<PublicKeyArg>,
+
     /// Comma-separated list of relays to fetch events from
     #[arg(
         long = "src-relays",

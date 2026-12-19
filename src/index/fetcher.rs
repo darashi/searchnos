@@ -5,6 +5,7 @@ use nostrwire::{ClientMessage, Event, Filter, RelayMessage, SubscriptionId};
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant, sleep, timeout_at};
 
+use crate::index::authors::AuthorFilter;
 use crate::index::handlers::{EventWriter, Source};
 use crate::relay_client::RelayClient;
 
@@ -14,15 +15,21 @@ const PING_INTERVAL: Duration = Duration::from_secs(55);
 /// Reconnect when the relay does not answer a Ping within this long.
 const PONG_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub fn spawn_fetcher(writer: &EventWriter, relays: Vec<String>, kinds: Vec<u16>) {
+pub fn spawn_fetcher(
+    writer: &EventWriter,
+    relays: Vec<String>,
+    kinds: Vec<u16>,
+    authors: AuthorFilter,
+) {
     tracing::info!(target: LOG_TARGET, relays = ?relays, kinds = ?kinds, "starting");
     for relay in relays {
         let relay: Arc<str> = relay.into();
         let events_tx = writer.sender.clone();
         let kinds = kinds.clone();
+        let authors = authors.clone();
         tokio::spawn(async move {
             loop {
-                match run_relay(&relay, &kinds, &events_tx).await {
+                match run_relay(&relay, &kinds, &events_tx, &authors).await {
                     Ok(()) => return,
                     Err(err) => tracing::warn!(
                         target: LOG_TARGET,
@@ -43,6 +50,7 @@ async fn run_relay(
     relay: &Arc<str>,
     kinds: &[u16],
     events: &mpsc::Sender<(Source, Arc<Event>)>,
+    authors: &AuthorFilter,
 ) -> anyhow::Result<()> {
     if kinds.is_empty() {
         return Err(anyhow!("fetcher requires at least one kind"));
@@ -83,7 +91,7 @@ async fn run_relay(
             RelayMessage::Event {
                 subscription: id,
                 event,
-            } if id == subscription && filter.matches(&event) => {
+            } if id == subscription && filter.matches(&event) && authors.allows(&event) => {
                 if let Err(err) = event.verify() {
                     tracing::warn!(
                         target: LOG_TARGET,
@@ -122,13 +130,31 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn filters_the_live_stream_before_queueing() {
+        let outside = crate::test_event(1, "outside");
+        let inside = crate::test_event(1, "inside");
+        let filter = crate::index::authors::filter_for(inside.pubkey);
+        let relay =
+            crate::relay_client::tests::fake_relay(true, vec![outside, inside.clone()]).await;
+        let (tx, mut rx) = mpsc::channel(2);
+        let err = run_relay(&relay.into(), &[1], &tx, &filter)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("test complete"));
+        assert_eq!(rx.try_recv().unwrap().1.id, inside.id);
+        assert!(rx.is_empty());
+    }
+
+    #[tokio::test]
     async fn ignores_unrequested_kinds() {
         let note = crate::test_event(1, "note");
         let metadata = crate::test_event(0, "{}");
         let relay =
             crate::relay_client::tests::fake_relay(true, vec![note, metadata.clone()]).await;
         let (tx, mut rx) = mpsc::channel(2);
-        let err = run_relay(&relay.into(), &[0], &tx).await.unwrap_err();
+        let err = run_relay(&relay.into(), &[0], &tx, &AuthorFilter::default())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("test complete"));
         assert_eq!(rx.try_recv().unwrap().1.id, metadata.id);
         assert!(rx.is_empty());

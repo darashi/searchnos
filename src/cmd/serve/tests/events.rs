@@ -16,6 +16,53 @@ async fn event_messages_are_accepted_when_enabled() {
     check_event_submission(true).await;
 }
 
+#[tokio::test]
+async fn filtered_client_submissions_receive_an_explicit_result() {
+    use nostr_sdk::prelude::{EventBuilder, Keys};
+
+    let _slot = SERVER_TEST_SLOTS.acquire().await.unwrap();
+    let common = test_common();
+    let mut args = super::default_serve_args(0);
+    let root = Keys::generate().public_key().to_hex();
+    let friend = Keys::generate();
+    let mut graph = nostr_social_graph::SocialGraph::new(&root);
+    graph
+        .add_positive_relation(&root, &friend.public_key().to_hex(), 1)
+        .unwrap();
+    let snapshot = std::path::Path::new(&common.db_path).with_extension("bin");
+    std::fs::write(&snapshot, graph.to_binary().unwrap()).unwrap();
+    args.social_graph = Some(snapshot.clone());
+    args.graph_root = Some(root.parse().unwrap());
+    args.allow_client_events = true;
+    let server = TestServer::start_with_args(common, args).await;
+    std::fs::remove_file(snapshot).unwrap();
+    let Some(server) = server else { return };
+    let addr = server.addr;
+    tokio::task::spawn_blocking(move || {
+        let (mut socket, _) = tungstenite::connect(format!("ws://{addr}")).unwrap();
+        for (keys, accepted) in [(Keys::generate(), false), (friend, true)] {
+            let note = EventBuilder::new(Kind::TextNote, "hello")
+                .finalize(&keys)
+                .unwrap();
+            let request = serde_json::json!(["EVENT", note]);
+            socket
+                .send(tungstenite::Message::Text(request.to_string().into()))
+                .unwrap();
+            let response: serde_json::Value =
+                serde_json::from_str(&socket.read().unwrap().to_string()).unwrap();
+            assert_eq!(response[0], "OK");
+            assert_eq!(response[1], note.id.to_hex());
+            assert_eq!(response[2], accepted);
+            if !accepted {
+                assert!(response[3].as_str().unwrap().starts_with("blocked:"));
+            }
+        }
+    })
+    .await
+    .unwrap();
+    server.stop().await;
+}
+
 async fn check_event_submission(allow_client_events: bool) {
     let _slot = SERVER_TEST_SLOTS.acquire().await.unwrap();
     let Some(server) = TestServer::start(test_common(), allow_client_events).await else {
